@@ -1,4 +1,4 @@
-﻿# Audify Rust rewrite — architecture and execution plan
+# Audify Rust rewrite — architecture and execution plan
 
 ## Objective
 
@@ -73,14 +73,14 @@ References:
 - Rust/Cargo 1.99.1 installed.
 - Installed Rust targets: `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`, and `x86_64-pc-windows-msvc`.
 - Android SDK detected at `C:\Users\HP\AppData\Local\Android\Sdk`.
-- Installed NDKs: 27.0.12077973 and 28.2.13676358. Slint's current Android guide recommends NDK r30+ for its prebuilt Skia renderer; install r30+ or deliberately build Skia from source before Android packaging.
+- Installed NDKs: 27.0.12077973, 28.2.13676358, and 30.0.16248370 (r30 installed during this session).
 - Java 21 is configured.
-- `ANDROID_HOME`/`ANDROID_NDK_ROOT` are not currently set in the process environment.
-- cargo-ndk/cargo-apk2 availability has not yet been confirmed.
+- `ANDROID_HOME`/`ANDROID_NDK_ROOT` are not globally configured; both were set per build command.
+- No ADB device is currently connected. cargo-ndk/cargo-apk2 availability has not yet been confirmed.
 
 ## Progress log
 
-- 2026-11-28: Confirmed isolated copy path `D:\New folder\Audify`; inspected current Android app, desktop Rust workspace, product/design docs, and local build tools. Created the isolated Rust workspace, Slint UI shell, and portable playback-state model. `cargo fmt --all -- --check` passes; the three core playback tests pass when compiled directly with rustc. Cargo dependency resolution is currently blocked because crates.io transfers return zero bytes, so Slint compilation and APK generation remain unverified. No APK is available yet.
-
-
-- Initial foundation checkpoint pushed to udify-rust/main at commit 6fc64532 (2026-11-28). The temporary Rust test symbol file was generated during validation and is being removed from the working tree; build outputs are now ignored.
+- 2026-11-28: Confirmed isolated copy path `D:\New folder\Audify`; inspected the Android app, desktop Rust workspace, product/design docs, and local build tools. Created the isolated Rust workspace, Slint UI shell, and portable playback-state model. `cargo fmt --all -- --check` passes; all three core playback tests pass when compiled directly with rustc.
+- Installed Android NDK `30.0.16248370`. Rust Android targets and Java 21 are already installed. No ADB device is currently connected.
+- Initial foundation pushed to `https://github.com/sachit1751-art/audify-rust` on `main` (latest checkpoint `0b2c1687`).
+- Slint compilation and APK generation are not yet verified: Cargo cannot download `i-slint-core` from crates.io because transfers return zero bytes / time out. Retry dependency resolution when registry access is available. No APK has been produced.
