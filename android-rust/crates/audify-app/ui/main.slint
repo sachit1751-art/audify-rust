@@ -1,0 +1,72 @@
+﻿import { Button, VerticalBox }
+
+export component MainWindow inherits Window {
+    title: "Audify Rust";
+    width: 390px;
+    height: 844px;
+    background: #090909;
+
+    in-out property <string> track-title: "Your music, in one place";
+    in-out property <string> artist-name: "Audify is being rebuilt in Rust";
+    in-out property <bool> playing: false;
+    callback play-clicked();
+    callback library-clicked();
+
+    VerticalBox {
+        padding: 24px;
+        spacing: 18px;
+
+        Text {
+            text: "AUDIFY";
+            color: #ffffff;
+            font-size: 24px;
+            font-weight: 700;
+        }
+
+        Rectangle {
+            background: #171717;
+            border-radius: 18px;
+            min-height: 420px;
+            VerticalBox {
+                alignment: center;
+                spacing: 12px;
+                Text {
+                    text: "RUST EDITION";
+                    color: #a3a3a3;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.track-title;
+                    color: #ffffff;
+                    font-size: 22px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.artist-name;
+                    color: #a3a3a3;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        Button {
+            text: root.playing ? "Pause" : "Play";
+            clicked => { root.play-clicked(); }
+        }
+        Button {
+            text: "Open library";
+            clicked => { root.library-clicked(); }
+        }
+        Text {
+            text: "Foundation build · playback engine not connected yet";
+            color: #737373;
+            font-size: 11px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

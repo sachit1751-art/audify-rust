@@ -1,0 +1,16 @@
+﻿[package]
+name = "audify-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+audify-core.workspace = true
+slint = { version = "1.19.1", features = ["backend-android-activity-06"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
