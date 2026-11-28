@@ -1,6 +1,7 @@
 ﻿[workspace]
 resolver = "3"
-members = ["crates/audify-app", "crates/audify-audio", "crates/audify-core", "crates/audify-playback", "crates/audify-storage"]
+exclude = ["desktop"]
+members = ["crates/audify-app", "crates/audify-audio", "crates/audify-core", "crates/audify-playback", "crates/audify-runtime", "crates/audify-storage"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,10 +13,10 @@ audify-audio = { path = "crates/audify-audio" }
 audify-playback = { path = "crates/audify-playback" }
 audify-core = { path = "crates/audify-core" }
 audify-storage = { path = "crates/audify-storage" }
+audify-runtime = { path = "crates/audify-runtime" }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-

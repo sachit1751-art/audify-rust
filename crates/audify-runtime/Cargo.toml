@@ -1,0 +1,10 @@
+[package]
+name = "audify-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+audify-core.workspace = true
+audify-playback.workspace = true
+audify-storage.workspace = true

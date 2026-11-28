@@ -404,6 +404,14 @@ impl AudifyDatabase {
         Ok(library)
     }
 
+    pub fn load_track(&self, track_id: &TrackId) -> StorageResult<Option<Track>> {
+        Ok(self.connection.query_row(
+            "SELECT track_id,title,artist,album,duration_ms,artwork_url FROM tracks WHERE track_id=?1",
+            [&track_id.0],
+            track_from_row,
+        ).optional()?)
+    }
+
     pub fn create_playlist(&self, name: &str) -> StorageResult<i64> {
         let name = name.trim();
         if name.is_empty() {

@@ -1,0 +1,514 @@
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use audify_core::{
+    AppDestination, AppNavigator, AppRoute, AppTab, BackAction, QueueEntry, Track, TrackId,
+};
+use audify_playback::{PlaybackSession, RepeatMode};
+use audify_storage::{
+    AudifyDatabase, HistoryRecord, PersistedPlaybackState, Playlist, SearchHistoryRecord,
+    StorageError,
+};
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    Storage(StorageError),
+    Audio(audify_playback::AudioError),
+    MissingTrack(TrackId),
+}
+
+impl From<StorageError> for RuntimeError {
+    fn from(value: StorageError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+impl From<audify_playback::AudioError> for RuntimeError {
+    fn from(value: audify_playback::AudioError) -> Self {
+        Self::Audio(value)
+    }
+}
+
+pub type RuntimeResult<T> = Result<T, RuntimeError>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppViewState {
+    pub selected_tab: AppTab,
+    pub destination: AppDestination,
+    pub library: Vec<Track>,
+    pub favorites: Vec<Track>,
+    pub history: Vec<(Track, HistoryRecord)>,
+    pub playlists: Vec<Playlist>,
+    pub queue: Vec<QueueEntry>,
+    pub current_track: Option<Track>,
+    pub is_playing: bool,
+    pub position_ms: u64,
+    pub repeat_mode: RepeatMode,
+    pub shuffle_enabled: bool,
+    pub playback_speed: f32,
+}
+
+/// Owns the persistent database, navigation state and playback session on the UI thread.
+/// Platform-specific UI code dispatches user actions here and renders `view_state()`.
+pub struct AppRuntime {
+    database: AudifyDatabase,
+    navigator: AppNavigator,
+    playback: PlaybackSession,
+    playback_speed: f32,
+    restored_track_id: Option<TrackId>,
+    restored_position_ms: u64,
+}
+
+impl AppRuntime {
+    pub fn new(database: AudifyDatabase) -> RuntimeResult<Self> {
+        let mut playback = PlaybackSession::default();
+        let saved_state = database.load_playback_state()?;
+        let playback_speed = if let Some(saved) = &saved_state {
+            playback.set_repeat_mode(parse_repeat_mode(&saved.repeat_mode));
+            playback.set_shuffle(saved.shuffle_enabled, saved.updated_at_ms);
+            saved.playback_speed
+        } else {
+            1.0
+        };
+        let restored_track_id = saved_state
+            .as_ref()
+            .and_then(|saved| saved.track_id.clone());
+        let restored_position_ms = saved_state.as_ref().map_or(0, |saved| saved.position_ms);
+        Ok(Self {
+            database,
+            navigator: AppNavigator::default(),
+            playback,
+            playback_speed: if playback_speed.is_finite() && (0.5..=2.0).contains(&playback_speed) {
+                playback_speed
+            } else {
+                1.0
+            },
+            restored_track_id,
+            restored_position_ms,
+        })
+    }
+
+    pub fn database(&self) -> &AudifyDatabase {
+        &self.database
+    }
+    pub fn navigator(&self) -> &AppNavigator {
+        &self.navigator
+    }
+    pub fn playback(&self) -> &PlaybackSession {
+        &self.playback
+    }
+
+    pub fn select_tab(&mut self, tab: AppTab) {
+        self.navigator.select_tab(tab);
+    }
+    pub fn open_route(&mut self, route: AppRoute) -> u64 {
+        self.navigator.push(route)
+    }
+    pub fn back(&mut self) -> BackAction {
+        self.navigator.pop()
+    }
+
+    pub fn toggle_favorite(&self, track_id: &TrackId, timestamp_ms: u64) -> RuntimeResult<bool> {
+        let next = !self.database.is_favorite(track_id)?;
+        self.database.set_favorite(track_id, next, timestamp_ms)?;
+        Ok(next)
+    }
+
+    pub fn record_search_query(&self, query: &str, timestamp_ms: u64) -> RuntimeResult<()> {
+        self.database.record_search_query(query, timestamp_ms)?;
+        Ok(())
+    }
+
+    pub fn record_search_entity(&self, entity: &SearchHistoryRecord) -> RuntimeResult<()> {
+        self.database.record_search_entity(entity)?;
+        Ok(())
+    }
+
+    pub fn create_playlist(&self, name: &str) -> RuntimeResult<i64> {
+        Ok(self.database.create_playlist(name)?)
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: i64, track_id: &TrackId) -> RuntimeResult<()> {
+        self.database.add_to_playlist(playlist_id, track_id)?;
+        Ok(())
+    }
+
+    pub fn remove_from_playlist(
+        &self,
+        playlist_id: i64,
+        track_id: &TrackId,
+    ) -> RuntimeResult<bool> {
+        Ok(self.database.remove_from_playlist(playlist_id, track_id)?)
+    }
+
+    pub fn delete_playlist(&self, playlist_id: i64) -> RuntimeResult<bool> {
+        Ok(self.database.delete_playlist(playlist_id)?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> RuntimeResult<()> {
+        self.database.set_setting(key, value)?;
+        Ok(())
+    }
+
+    pub fn show_listen_together_tab(&self) -> RuntimeResult<bool> {
+        Ok(self
+            .database
+            .get_setting("show_listen_together_tab_v2")?
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")))
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) -> RuntimeResult<()> {
+        self.playback.set_repeat_mode(mode);
+        self.persist_playback_state()
+    }
+
+    pub fn set_shuffle(&mut self, enabled: bool) -> RuntimeResult<()> {
+        self.playback.set_shuffle(enabled, now_ms());
+        self.persist_playback_state()
+    }
+
+    pub fn enqueue_local(
+        &mut self,
+        track_id: &TrackId,
+        path: impl AsRef<Path>,
+    ) -> RuntimeResult<u64> {
+        let track = self
+            .database
+            .load_track(track_id)?
+            .ok_or_else(|| RuntimeError::MissingTrack(track_id.clone()))?;
+        Ok(self.playback.enqueue_local(track, path))
+    }
+
+    pub fn play_local(&mut self, track_id: &TrackId, path: impl AsRef<Path>) -> RuntimeResult<u64> {
+        let occurrence = self.enqueue_local(track_id, path)?;
+        self.playback.play_occurrence(occurrence)?;
+        self.restored_track_id = Some(track_id.clone());
+        self.restored_position_ms = 0;
+        self.database.record_play(track_id, now_ms())?;
+        self.persist_playback_state()?;
+        Ok(occurrence)
+    }
+
+    pub fn pause(&mut self) -> RuntimeResult<()> {
+        self.playback.pause();
+        self.persist_playback_state()
+    }
+
+    pub fn resume(&mut self) -> RuntimeResult<()> {
+        self.playback.resume();
+        self.persist_playback_state()
+    }
+
+    pub fn play_next(&mut self) -> RuntimeResult<Option<u64>> {
+        let occurrence = self.playback.play_next()?;
+        if occurrence.is_some() {
+            self.record_current_play()?;
+        }
+        Ok(occurrence)
+    }
+
+    pub fn play_previous(&mut self) -> RuntimeResult<Option<u64>> {
+        let occurrence = self.playback.play_previous()?;
+        if occurrence.is_some() {
+            self.record_current_play()?;
+        }
+        Ok(occurrence)
+    }
+
+    pub fn handle_track_ended(&mut self) -> RuntimeResult<Option<u64>> {
+        let occurrence = self.playback.handle_track_ended()?;
+        if occurrence.is_some() {
+            self.record_current_play()?;
+        }
+        Ok(occurrence)
+    }
+
+    pub fn persist_playback_state(&self) -> RuntimeResult<()> {
+        let current_track_id = self
+            .playback
+            .current_track()
+            .map(|track| track.id.clone())
+            .or_else(|| self.restored_track_id.clone());
+        let position_ms = if self.playback.current_track().is_some() {
+            self.playback.elapsed().as_millis().min(u64::MAX as u128) as u64
+        } else {
+            self.restored_position_ms
+        };
+        let state = PersistedPlaybackState {
+            track_id: current_track_id,
+            position_ms,
+            repeat_mode: repeat_mode_name(self.playback.repeat_mode()).into(),
+            shuffle_enabled: self.playback.shuffle_enabled(),
+            playback_speed: self.playback_speed,
+            updated_at_ms: now_ms(),
+        };
+        self.database.save_playback_state(&state)?;
+        Ok(())
+    }
+
+    pub fn view_state(&self) -> RuntimeResult<AppViewState> {
+        let library = self.database.load_library()?;
+        let restored_track = match &self.restored_track_id {
+            Some(track_id) => self.database.load_track(track_id)?,
+            None => None,
+        };
+        let current_track = self.playback.current_track().cloned().or(restored_track);
+        let position_ms = if self.playback.current_track().is_some() {
+            self.playback.elapsed().as_millis().min(u64::MAX as u128) as u64
+        } else {
+            self.restored_position_ms
+        };
+        Ok(AppViewState {
+            selected_tab: self.navigator.selected_tab(),
+            destination: self.navigator.destination(),
+            library: library.tracks().to_vec(),
+            favorites: self.database.load_favorites()?,
+            history: self.database.load_history(100)?,
+            playlists: self.database.list_playlists()?,
+            queue: self.playback.queue().entries().to_vec(),
+            current_track,
+            is_playing: self.playback.is_playing(),
+            position_ms,
+            repeat_mode: self.playback.repeat_mode(),
+            shuffle_enabled: self.playback.shuffle_enabled(),
+            playback_speed: self.playback_speed,
+        })
+    }
+
+    /// Searches the persisted local catalogue without mutating search history.
+    /// Call `record_search_query` only when the user submits or selects a query.
+    pub fn search_library(&self, query: &str) -> RuntimeResult<Vec<Track>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = query.to_lowercase();
+        Ok(self
+            .database
+            .load_library()?
+            .tracks()
+            .iter()
+            .filter(|track| {
+                track.title.to_lowercase().contains(&query)
+                    || track.artist.to_lowercase().contains(&query)
+                    || track
+                        .album
+                        .as_deref()
+                        .is_some_and(|album| album.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn record_current_play(&mut self) -> RuntimeResult<()> {
+        if let Some(track) = self.playback.current_track() {
+            let track_id = track.id.clone();
+            self.restored_track_id = Some(track_id.clone());
+            self.restored_position_ms = 0;
+            self.database.record_play(&track_id, now_ms())?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_repeat_mode(value: &str) -> RepeatMode {
+    match value.to_ascii_lowercase().as_str() {
+        "one" => RepeatMode::One,
+        "all" => RepeatMode::All,
+        _ => RepeatMode::Off,
+    }
+}
+
+fn repeat_mode_name(value: RepeatMode) -> &'static str {
+    match value {
+        RepeatMode::Off => "off",
+        RepeatMode::One => "one",
+        RepeatMode::All => "all",
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(u64::MAX as u128) as u64
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: TrackId(id.into()),
+            title: format!("Track {id}"),
+            artist: "Test Artist".into(),
+            album: Some("Test Album".into()),
+            duration_ms: Some(180_000),
+            artwork_url: None,
+        }
+    }
+
+    fn runtime() -> AppRuntime {
+        let database = AudifyDatabase::in_memory().unwrap();
+        database.save_track(&track("local:one")).unwrap();
+        AppRuntime::new(database).unwrap()
+    }
+
+    #[test]
+    fn navigation_routes_are_reflected_in_the_app_view_state() {
+        let mut app = runtime();
+        app.select_tab(AppTab::Library);
+        app.open_route(AppRoute::Search);
+        app.open_route(AppRoute::NowPlaying);
+        assert_eq!(
+            app.view_state().unwrap().destination,
+            AppDestination::Route(app.navigator().routes().last().unwrap().clone())
+        );
+        assert_eq!(app.back(), BackAction::RoutePopped);
+        assert_eq!(
+            app.view_state().unwrap().destination,
+            AppDestination::Route(app.navigator().routes().last().unwrap().clone())
+        );
+        assert_eq!(app.back(), BackAction::RoutePopped);
+        assert_eq!(
+            app.view_state().unwrap().destination,
+            AppDestination::Tab(AppTab::Library)
+        );
+    }
+
+    #[test]
+    fn favorite_and_search_actions_update_persistent_view_state() {
+        let app = runtime();
+        let id = TrackId("local:one".into());
+        assert!(app.toggle_favorite(&id, 100).unwrap());
+        app.record_search_query("lofi", 200).unwrap();
+        app.record_search_entity(&SearchHistoryRecord {
+            id: "local:one".into(),
+            title: "Track local:one".into(),
+            subtitle: "Test Artist".into(),
+            artwork_url: None,
+            entity_type: "TRACK".into(),
+            timestamp_ms: 300,
+        })
+        .unwrap();
+        let view = app.view_state().unwrap();
+        assert_eq!(view.favorites.len(), 1);
+        assert_eq!(view.favorites[0].id, id);
+        assert_eq!(app.database().load_search_queries().unwrap(), vec!["lofi"]);
+        assert_eq!(
+            app.database().load_search_history().unwrap()[0].id,
+            "local:one"
+        );
+    }
+
+    #[test]
+    fn repeat_and_shuffle_preferences_restore_from_sqlite() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        database
+            .save_playback_state(&PersistedPlaybackState {
+                track_id: Some(TrackId("local:one".into())),
+                position_ms: 1200,
+                repeat_mode: "all".into(),
+                shuffle_enabled: true,
+                playback_speed: 1.0,
+                updated_at_ms: 500,
+            })
+            .unwrap();
+        let mut app = AppRuntime::new(database).unwrap();
+        let view = app.view_state().unwrap();
+        assert_eq!(view.repeat_mode, RepeatMode::All);
+        assert!(view.shuffle_enabled);
+        app.set_repeat_mode(RepeatMode::One).unwrap();
+        let saved = app.database().load_playback_state().unwrap().unwrap();
+        assert_eq!(saved.track_id, Some(TrackId("local:one".into())));
+        assert_eq!(saved.position_ms, 1200);
+        assert_eq!(saved.repeat_mode, "one");
+        assert!(saved.shuffle_enabled);
+    }
+
+    #[test]
+    fn saved_track_and_position_are_restored_into_the_view_state() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        database.save_track(&track("local:one")).unwrap();
+        database
+            .save_playback_state(&PersistedPlaybackState {
+                track_id: Some(TrackId("local:one".into())),
+                position_ms: 42_500,
+                repeat_mode: "off".into(),
+                shuffle_enabled: false,
+                playback_speed: 1.0,
+                updated_at_ms: 500,
+            })
+            .unwrap();
+        let app = AppRuntime::new(database).unwrap();
+        let view = app.view_state().unwrap();
+        assert_eq!(view.current_track.unwrap().id, TrackId("local:one".into()));
+        assert_eq!(view.position_ms, 42_500);
+        assert!(!view.is_playing);
+    }
+
+    #[test]
+    fn local_search_matches_title_artist_and_album_case_insensitively() {
+        let app = runtime();
+        assert_eq!(app.search_library("TRACK LOCAL").unwrap().len(), 1);
+        assert_eq!(app.search_library("test artist").unwrap().len(), 1);
+        assert_eq!(app.search_library("test album").unwrap().len(), 1);
+        assert!(app.search_library("missing").unwrap().is_empty());
+        assert!(app.search_library("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn playlist_actions_round_trip_through_runtime() {
+        let app = runtime();
+        let playlist_id = app.create_playlist("Road Trip").unwrap();
+        let track_id = TrackId("local:one".into());
+        app.add_to_playlist(playlist_id, &track_id).unwrap();
+        let view = app.view_state().unwrap();
+        assert_eq!(view.playlists.len(), 1);
+        assert_eq!(view.playlists[0].track_ids, vec![track_id.clone()]);
+        assert!(app.remove_from_playlist(playlist_id, &track_id).unwrap());
+        assert!(app.delete_playlist(playlist_id).unwrap());
+    }
+
+    #[test]
+    fn play_request_for_missing_track_fails_without_mutating_the_queue() {
+        let mut app = runtime();
+        let result = app.enqueue_local(&TrackId("missing".into()), "missing.mp3");
+        assert!(matches!(result, Err(RuntimeError::MissingTrack(_))));
+        assert!(app.view_state().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn enqueue_local_uses_the_persisted_track_and_retains_queue_occurrence_identity() {
+        let mut app = runtime();
+        let occurrence = app
+            .enqueue_local(&TrackId("local:one".into()), "music/one.flac")
+            .unwrap();
+        let view = app.view_state().unwrap();
+        assert_eq!(view.queue.len(), 1);
+        assert_eq!(view.queue[0].occurrence_id, occurrence);
+        assert_eq!(view.queue[0].track.title, "Track local:one");
+        assert_eq!(view.queue[0].track.artwork_url, None);
+    }
+
+    #[test]
+    fn optional_listen_together_tab_respects_the_legacy_setting_key() {
+        let app = runtime();
+        assert!(!app.show_listen_together_tab().unwrap());
+        app.set_setting("show_listen_together_tab_v2", "true")
+            .unwrap();
+        assert!(app.show_listen_together_tab().unwrap());
+    }
+
+    #[test]
+    fn runtime_elapsed_is_zero_without_an_active_audio_engine() {
+        let app = runtime();
+        assert_eq!(app.playback().elapsed(), Duration::ZERO);
+        assert!(!app.view_state().unwrap().is_playing);
+    }
+}

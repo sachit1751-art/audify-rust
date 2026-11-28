@@ -4,7 +4,8 @@ use std::{
     time::Duration,
 };
 
-use audify_audio::{AudioEngine, AudioError, EngineState};
+pub use audify_audio::AudioError;
+use audify_audio::{AudioEngine, EngineState};
 use audify_core::{PlaybackQueue, Track};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,6 +226,10 @@ impl PlaybackSession {
         self.engine
             .as_ref()
             .map_or(Duration::ZERO, AudioEngine::elapsed)
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        self.queue.current().map(|entry| &entry.track)
     }
 
     pub fn remove(&mut self, occurrence_id: u64) -> bool {
