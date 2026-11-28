@@ -1,3 +1,4 @@
+pub use audify_core::{AppDestination, AppNavigator, AppRoute, AppTab, BackAction};
 pub use audify_playback::PlaybackSession;
 use slint::ComponentHandle;
 

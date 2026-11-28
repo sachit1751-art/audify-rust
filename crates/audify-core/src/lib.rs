@@ -1,3 +1,5 @@
+mod navigation;
+pub use navigation::{AppDestination, AppNavigator, AppRoute, AppTab, BackAction, RouteEntry};
 mod library;
 mod lyrics;
 pub use library::{MusicLibrary, MusicProvider, ProviderError, StreamVariant};
