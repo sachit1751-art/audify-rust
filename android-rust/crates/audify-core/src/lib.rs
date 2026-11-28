@@ -1,3 +1,6 @@
+mod queue;
+pub use queue::PlaybackQueue;
+
 /// Stable media identity. Provider-specific identifiers remain namespaced.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId(pub String);
