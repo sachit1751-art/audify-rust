@@ -24,7 +24,7 @@ Rebuild the Android Audify application in Rust while preserving its existing scr
 
 1. Existing Android Room database: `audify-library.db`, schema version 2. Do not change `PRAGMA user_version` or overwrite Room-owned tables.
 2. Rust-owned tables use the `rust_` prefix. On opening the same database, import Room `songs`, `favorites`, `history`, `playlists` and `playlist_songs` once, transactionally. Existing Room tables remain intact.
-3. Existing `SharedPreferences` settings and search-history JSON are not yet imported. This remains a data-migration task.
+3. Rust import APIs now parse the `audify_settings.xml` primitive settings, search-history JSON and add-on query JSON. Sensitive keys containing token/cookie/password/secret/credential/auth/session markers are excluded from plaintext import. The Android startup adapter still needs to read the actual preference file and invoke these APIs.
 4. Preserve package ID `com.music.audify` and signing identity for upgrades only after the existing release key is verified. Use a separate development package until then.
 5. Keep all Kotlin/Compose source intact as a reference. It must not be packaged into the final Rust app.
 6. No feature may be marked migrated until its Rust implementation and Android behaviour are tested.
@@ -57,9 +57,9 @@ This inventory is a starting parity map, not proof that every component or inter
 - `audify-core`: track/library identity, occurrence-aware queue, navigation and synchronized lyrics timeline.
 - `audify-audio`: Symphonia decoding for MP3, AAC, FLAC, Ogg/Vorbis, WAV/PCM; SPSC PCM ring buffer; CPAL output feature; Android AAudio output. Playback elapsed time now counts samples consumed by the output callback rather than samples merely decoded into the buffer.
 - `audify-playback`: local queue occurrence-to-file mapping, play/pause/resume/stop, previous/next, repeat Off/One/All and shuffle with original-order restoration.
-- `audify-storage`: SQLite tracks, playlists, settings, downloads, favorites, play history, entity/query search history and playback state. Rust tables are namespaced; Room v2 tables and `user_version` are preserved. One-time Room import has a dedicated test.
+- `audify-storage`: SQLite tracks, artwork URLs, Room provider metadata, playlists, settings, downloads, favorites, play history, entity/query search history and playback state. Rust tables are namespaced; Room v2 tables and `user_version` are preserved. Both Room v2 import and legacy Rust v1 schema upgrades have dedicated tests. Import parsers cover primitive types and string sets in `audify_settings.xml`, plus the two JSON search-history values. `open_android_app_data` targets the existing `databases/audify-library.db` path and the SharedPreferences importer reads `shared_prefs/audify_settings.xml`; the Android startup adapter is drafted but not yet compiled.
 - Latest portable test run before the current playback changes: 31 tests passed. Rerun after current edits before committing.
-- Audio library cross-compiled for Android arm64-v8a, armeabi-v7a and x86_64 in the previous checkpoint. Re-run after current audio changes.
+- The portable Rust stack (`audify-core`, `audify-audio`, `audify-playback`, `audify-storage`, including bundled SQLite) cross-compiles for arm64-v8a, armeabi-v7a and x86_64 with NDK 28.2.13676358. These are library checks, not final `.so` page-size audits, APK builds or device tests.
 - `audify-app` is still a minimal Slint screen and is not integrated with real library, playback or navigation state. No complete UI parity is claimed.
 - Slint's Android backend pulls `i-slint-renderer-skia` and its bindgen/Skia dependency chain. Offline Cargo resolution currently fails because `cexpr` is missing from the local registry cache. Online crates.io and rsproxy transfers stalled/failed in this environment. Slint default features have been narrowed explicitly, but this does not remove the backend's required Skia dependency.
 - The Android app has not compiled; no APK exists. No ADB device was connected at the last check, so no phone playback or lifecycle validation has occurred.

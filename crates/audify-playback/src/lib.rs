@@ -213,6 +213,14 @@ impl PlaybackSession {
             .map_or(EngineState::Stopped, AudioEngine::state)
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.state() == EngineState::Playing
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state() == EngineState::Paused
+    }
+
     pub fn elapsed(&self) -> Duration {
         self.engine
             .as_ref()
@@ -250,6 +258,7 @@ mod tests {
             artist: "Test".into(),
             album: None,
             duration_ms: None,
+            artwork_url: None,
         }
     }
 

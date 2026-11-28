@@ -83,6 +83,7 @@ mod tests {
             artist: artist.into(),
             album: album.map(str::to_owned),
             duration_ms: None,
+            artwork_url: None,
         }
     }
 

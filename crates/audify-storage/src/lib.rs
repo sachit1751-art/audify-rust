@@ -5,12 +5,19 @@ use std::path::Path;
 #[derive(Debug)]
 pub enum StorageError {
     Sqlite(rusqlite::Error),
+    Io(std::io::Error),
     InvalidValue(&'static str),
 }
 
 impl From<rusqlite::Error> for StorageError {
     fn from(value: rusqlite::Error) -> Self {
         Self::Sqlite(value)
+    }
+}
+
+impl From<std::io::Error> for StorageError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
     }
 }
 
@@ -59,6 +66,17 @@ pub struct PersistedPlaybackState {
     pub updated_at_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackProviderMetadata {
+    pub track_id: TrackId,
+    pub artist_id: Option<String>,
+    pub artists_json: Option<String>,
+    pub album_id: Option<String>,
+    pub is_video: bool,
+    pub is_video_origin: bool,
+    pub set_video_id: Option<String>,
+}
+
 /// SQLite persistence boundary. Signed stream URLs and provider credentials are deliberately excluded.
 pub struct AudifyDatabase {
     connection: Connection,
@@ -79,6 +97,34 @@ impl AudifyDatabase {
         Ok(database)
     }
 
+    /// Opens the same database file used by the existing Room repository.
+    /// `ANativeActivity.internalDataPath` may point at the app's `files` directory;
+    /// in that case its parent is the app data directory containing `databases/`.
+    pub fn open_android_app_data(internal_data_path: impl AsRef<Path>) -> StorageResult<Self> {
+        let data_dir = android_data_directory(internal_data_path.as_ref());
+        let database_dir = data_dir.join("databases");
+        std::fs::create_dir_all(&database_dir)?;
+        Self::open(database_dir.join("audify-library.db"))
+    }
+
+    /// Imports the legacy `audify_settings` SharedPreferences file from the app data directory.
+    /// Missing files are left unmarked so a later startup can still import them.
+    pub fn import_android_shared_preferences(
+        &self,
+        internal_data_path: impl AsRef<Path>,
+    ) -> StorageResult<(bool, bool)> {
+        let data_dir = android_data_directory(internal_data_path.as_ref());
+        let preferences_path = data_dir.join("shared_prefs").join("audify_settings.xml");
+        let xml = match std::fs::read_to_string(preferences_path) {
+            Ok(xml) => Some(xml),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        let settings = self.import_legacy_settings_preferences_xml(xml.as_deref())?;
+        let search = self.import_legacy_search_preferences_xml(xml.as_deref())?;
+        Ok((settings, search))
+    }
+
     fn migrate(&self) -> StorageResult<()> {
         self.connection.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -88,7 +134,8 @@ impl AudifyDatabase {
                  title TEXT NOT NULL,
                  artist TEXT NOT NULL,
                  album TEXT,
-                 duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms >= 0)
+                 duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms >= 0),
+                 artwork_url TEXT
              );
              CREATE TABLE IF NOT EXISTS playlists (
                  id INTEGER PRIMARY KEY,
@@ -119,6 +166,15 @@ impl AudifyDatabase {
              CREATE TABLE IF NOT EXISTS rust_favorites (
                  track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
                  added_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rust_track_metadata (
+                 track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
+                 artist_id TEXT,
+                 artists_json TEXT,
+                 album_id TEXT,
+                 is_video INTEGER NOT NULL DEFAULT 0,
+                 is_video_origin INTEGER NOT NULL DEFAULT 0,
+                 set_video_id TEXT
              );
              CREATE TABLE IF NOT EXISTS rust_history (
                  track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
@@ -163,6 +219,15 @@ impl AudifyDatabase {
              );
              INSERT OR IGNORE INTO rust_schema_meta(key,value) VALUES('schema_version','2');",
         )?;
+        let has_artwork_url: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tracks') WHERE name='artwork_url')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_artwork_url {
+            self.connection
+                .execute_batch("ALTER TABLE tracks ADD COLUMN artwork_url TEXT;")?;
+        }
         self.import_legacy_room_v2()?;
         Ok(())
     }
@@ -192,12 +257,18 @@ impl AudifyDatabase {
         let tx = self.connection.unchecked_transaction()?;
         if has_table("songs")? {
             tx.execute(
-                "INSERT OR IGNORE INTO tracks(track_id,title,artist,album,duration_ms)
+                "INSERT OR IGNORE INTO tracks(track_id,title,artist,album,duration_ms,artwork_url)
                  SELECT videoId,COALESCE(title,''),COALESCE(artist,''),albumName,
                    CASE WHEN durationText GLOB '[0-9]*:[0-9]*' THEN
                      CAST(substr(durationText,1,instr(durationText,':')-1) AS INTEGER)*60000 +
                      CAST(substr(durationText,instr(durationText,':')+1) AS INTEGER)*1000
-                   ELSE NULL END
+                   ELSE NULL END,thumbnailUrl
+                 FROM songs WHERE videoId IS NOT NULL AND videoId <> ''",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO rust_track_metadata(track_id,artist_id,artists_json,album_id,is_video,is_video_origin,set_video_id)
+                 SELECT videoId,artistId,artistsJson,albumId,COALESCE(isVideo,0),COALESCE(isVideoOrigin,0),setVideoId
                  FROM songs WHERE videoId IS NOT NULL AND videoId <> ''",
                 [],
             )?;
@@ -280,15 +351,41 @@ impl AudifyDatabase {
             })
             .transpose()?;
         self.connection.execute(
-            "INSERT INTO tracks(track_id,title,artist,album,duration_ms) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(track_id) DO UPDATE SET title=excluded.title, artist=excluded.artist, album=excluded.album, duration_ms=excluded.duration_ms",
-            params![track.id.0, track.title, track.artist, track.album, duration],
+            "INSERT INTO tracks(track_id,title,artist,album,duration_ms,artwork_url) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(track_id) DO UPDATE SET title=excluded.title, artist=excluded.artist, album=excluded.album,
+             duration_ms=excluded.duration_ms, artwork_url=excluded.artwork_url",
+            params![track.id.0, track.title, track.artist, track.album, duration, track.artwork_url],
         )?;
         Ok(())
     }
 
+    pub fn load_track_metadata(
+        &self,
+        track_id: &TrackId,
+    ) -> StorageResult<Option<TrackProviderMetadata>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT artist_id,artists_json,album_id,is_video,is_video_origin,set_video_id
+             FROM rust_track_metadata WHERE track_id=?1",
+                [&track_id.0],
+                |row| {
+                    Ok(TrackProviderMetadata {
+                        track_id: track_id.clone(),
+                        artist_id: row.get(0)?,
+                        artists_json: row.get(1)?,
+                        album_id: row.get(2)?,
+                        is_video: row.get(3)?,
+                        is_video_origin: row.get(4)?,
+                        set_video_id: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn load_library(&self) -> StorageResult<MusicLibrary> {
-        let mut statement = self.connection.prepare("SELECT track_id,title,artist,album,duration_ms FROM tracks ORDER BY title COLLATE NOCASE")?;
+        let mut statement = self.connection.prepare("SELECT track_id,title,artist,album,duration_ms,artwork_url FROM tracks ORDER BY title COLLATE NOCASE")?;
         let rows = statement.query_map([], |row| {
             let duration: Option<i64> = row.get(4)?;
             Ok(Track {
@@ -297,6 +394,7 @@ impl AudifyDatabase {
                 artist: row.get(2)?,
                 album: row.get(3)?,
                 duration_ms: duration.map(|value| value as u64),
+                artwork_url: row.get(5)?,
             })
         })?;
         let mut library = MusicLibrary::default();
@@ -446,7 +544,7 @@ impl AudifyDatabase {
 
     pub fn load_favorites(&self) -> StorageResult<Vec<Track>> {
         let mut statement = self.connection.prepare(
-            "SELECT t.track_id,t.title,t.artist,t.album,t.duration_ms
+            "SELECT t.track_id,t.title,t.artist,t.album,t.duration_ms,t.artwork_url
              FROM tracks t JOIN rust_favorites f ON f.track_id=t.track_id
              ORDER BY f.added_at_ms DESC",
         )?;
@@ -469,7 +567,7 @@ impl AudifyDatabase {
     pub fn load_history(&self, limit: usize) -> StorageResult<Vec<(Track, HistoryRecord)>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut statement = self.connection.prepare(
-            "SELECT t.track_id,t.title,t.artist,t.album,t.duration_ms,h.last_played_at_ms,h.play_count
+            "SELECT t.track_id,t.title,t.artist,t.album,t.duration_ms,t.artwork_url,h.last_played_at_ms,h.play_count
              FROM rust_history h JOIN tracks t ON t.track_id=h.track_id
              ORDER BY h.last_played_at_ms DESC LIMIT ?1",
         )?;
@@ -477,8 +575,8 @@ impl AudifyDatabase {
             let track = track_from_row(row)?;
             let history = HistoryRecord {
                 track_id: track.id.clone(),
-                last_played_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                play_count: row.get::<_, i64>(6)?.max(1) as u32,
+                last_played_at_ms: row.get::<_, i64>(6)?.max(0) as u64,
+                play_count: row.get::<_, i64>(7)?.max(1) as u32,
             };
             Ok((track, history))
         })?;
@@ -535,6 +633,166 @@ impl AudifyDatabase {
         self.connection
             .execute("DELETE FROM rust_search_queries", [])?;
         Ok(())
+    }
+
+    /// Imports the two JSON values stored in `shared_prefs/audify_settings.xml`.
+    /// The XML file is read by the Android adapter; parsing and persistence stay in Rust.
+    /// A missing file is not marked complete, so a later startup can still import it.
+    pub fn import_legacy_search_preferences_xml(&self, xml: Option<&str>) -> StorageResult<bool> {
+        let Some(xml) = xml else { return Ok(false) };
+        let imported: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM rust_schema_meta WHERE key='search_preferences_import'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if imported.as_deref() == Some("complete") {
+            return Ok(false);
+        }
+
+        let history_json = shared_pref_string(xml, "search_history").unwrap_or_else(|| "[]".into());
+        let addon_json =
+            shared_pref_string(xml, "addon_search_history").unwrap_or_else(|| "[]".into());
+        let history: serde_json::Value = serde_json::from_str(&history_json)
+            .map_err(|_| StorageError::InvalidValue("legacy search history JSON is invalid"))?;
+        let addon: serde_json::Value = serde_json::from_str(&addon_json).map_err(|_| {
+            StorageError::InvalidValue("legacy addon search history JSON is invalid")
+        })?;
+        let history = history.as_array().ok_or(StorageError::InvalidValue(
+            "legacy search history must be a JSON array",
+        ))?;
+        let addon = addon.as_array().ok_or(StorageError::InvalidValue(
+            "legacy addon search history must be a JSON array",
+        ))?;
+
+        let mut seen_entities = std::collections::HashSet::new();
+        let mut entities = Vec::new();
+        for value in history {
+            let Some(id) = value.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let normalized_id = id.to_lowercase();
+            if id.trim().is_empty() || !seen_entities.insert(normalized_id) {
+                continue;
+            }
+            let mut entity_type = value
+                .get("entityType")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("TRACK")
+                .to_owned();
+            if entity_type == "TRACK" && id.starts_with("MPSPP") {
+                entity_type = "OTHER".into();
+            }
+            entities.push(SearchHistoryRecord {
+                id: id.to_owned(),
+                title: value
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                subtitle: value
+                    .get("subtitle")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                artwork_url: value
+                    .get("artworkUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                entity_type,
+                timestamp_ms: value
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            });
+            if entities.len() == 20 {
+                break;
+            }
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(u64::MAX as u128) as u64
+            });
+        let mut seen_queries = std::collections::HashSet::new();
+        let mut queries = Vec::new();
+        for value in addon {
+            let Some(query) = value.as_str().map(str::trim) else {
+                continue;
+            };
+            if query.is_empty() || !seen_queries.insert(query.to_lowercase()) {
+                continue;
+            }
+            queries.push(query.to_owned());
+            if queries.len() == 20 {
+                break;
+            }
+        }
+
+        let tx = self.connection.unchecked_transaction()?;
+        for entity in entities {
+            tx.execute(
+                "INSERT OR IGNORE INTO rust_search_history(id,title,subtitle,artwork_url,entity_type,timestamp_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![entity.id, entity.title, entity.subtitle, entity.artwork_url,
+                    entity.entity_type, to_sqlite_int(entity.timestamp_ms, "legacy search timestamp")?],
+            )?;
+        }
+        for (index, query) in queries.into_iter().enumerate() {
+            let timestamp = now.saturating_sub(index as u64);
+            tx.execute(
+                "INSERT OR IGNORE INTO rust_search_queries(query,timestamp_ms) VALUES(?1,?2)",
+                params![query, to_sqlite_int(timestamp, "legacy query timestamp")?],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO rust_schema_meta(key,value) VALUES('search_preferences_import','complete')
+             ON CONFLICT(key) DO UPDATE SET value='complete'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Imports primitive values from Android's `audify_settings.xml` into the
+    /// Rust settings table. Encrypted auth/session material is not copied here.
+    pub fn import_legacy_settings_preferences_xml(&self, xml: Option<&str>) -> StorageResult<bool> {
+        let Some(xml) = xml else { return Ok(false) };
+        let imported: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM rust_schema_meta WHERE key='settings_preferences_import'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if imported.as_deref() == Some("complete") {
+            return Ok(false);
+        }
+
+        let entries = parse_android_shared_preferences(xml);
+        let tx = self.connection.unchecked_transaction()?;
+        for (key, value) in entries {
+            if key == "search_history"
+                || key == "addon_search_history"
+                || is_sensitive_preference_key(&key)
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO settings(key,value) VALUES(?1,?2)",
+                params![key, value],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO rust_schema_meta(key,value) VALUES('settings_preferences_import','complete')
+             ON CONFLICT(key) DO UPDATE SET value='complete'", [],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn record_search_query(&self, query: &str, timestamp_ms: u64) -> StorageResult<()> {
@@ -627,8 +885,148 @@ impl AudifyDatabase {
     }
 }
 
+fn android_data_directory(internal_data_path: &Path) -> std::path::PathBuf {
+    if internal_data_path
+        .file_name()
+        .is_some_and(|name| name == "files")
+    {
+        internal_data_path
+            .parent()
+            .unwrap_or(internal_data_path)
+            .to_path_buf()
+    } else {
+        internal_data_path.to_path_buf()
+    }
+}
+
 fn to_sqlite_int(value: u64, label: &'static str) -> StorageResult<i64> {
     i64::try_from(value).map_err(|_| StorageError::InvalidValue(label))
+}
+
+fn shared_pref_string(xml: &str, key: &str) -> Option<String> {
+    for (start, _) in xml.match_indices("<string") {
+        let open_end = start + xml[start..].find('>')?;
+        let attributes = &xml[start..=open_end];
+        let double_quoted = format!("name=\"{key}\"");
+        let single_quoted = format!("name='{key}'");
+        if !attributes.contains(&double_quoted) && !attributes.contains(&single_quoted) {
+            continue;
+        }
+        let content_start = open_end + 1;
+        let content_end = content_start + xml[content_start..].find("</string>")?;
+        let mut value = xml[content_start..content_end].to_owned();
+        value = value
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        return Some(value);
+    }
+    None
+}
+
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let marker = format!("{name}=\"");
+    let start = tag.find(&marker)? + marker.len();
+    let end = start + tag[start..].find('"')?;
+    Some(decode_xml_entities(&tag[start..end]))
+}
+
+fn decode_xml_entities(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_android_shared_preferences(xml: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for tag in ["string", "boolean", "int", "long", "float"] {
+        let prefix = format!("<{tag} ");
+        let closing = format!("</{tag}>");
+        for (start, _) in xml.match_indices(&prefix) {
+            let Some(relative_end) = xml[start..].find('>') else {
+                continue;
+            };
+            let open_end = start + relative_end;
+            let attributes = &xml[start..=open_end];
+            let Some(key) = xml_attribute(attributes, "name") else {
+                continue;
+            };
+            let value = if tag == "string" {
+                let content_start = open_end + 1;
+                let content_end = if attributes.ends_with("/>") {
+                    content_start
+                } else {
+                    let Some(relative_close) = xml[content_start..].find(&closing) else {
+                        continue;
+                    };
+                    content_start + relative_close
+                };
+                decode_xml_entities(&xml[content_start..content_end])
+            } else {
+                let Some(value) = xml_attribute(attributes, "value") else {
+                    continue;
+                };
+                value
+            };
+            entries.push((key, value));
+        }
+    }
+    for (start, _) in xml.match_indices("<set ") {
+        let Some(relative_end) = xml[start..].find('>') else {
+            continue;
+        };
+        let open_end = start + relative_end;
+        let attributes = &xml[start..=open_end];
+        let Some(key) = xml_attribute(attributes, "name") else {
+            continue;
+        };
+        if attributes.ends_with("/>") {
+            entries.push((key, "[]".into()));
+            continue;
+        }
+        let content_start = open_end + 1;
+        let Some(relative_close) = xml[content_start..].find("</set>") else {
+            continue;
+        };
+        let content = &xml[content_start..content_start + relative_close];
+        let mut values = Vec::new();
+        for (item_start, _) in content.match_indices("<string>") {
+            let value_start = item_start + "<string>".len();
+            let Some(relative_item_end) = content[value_start..].find("</string>") else {
+                continue;
+            };
+            values.push(decode_xml_entities(
+                &content[value_start..value_start + relative_item_end],
+            ));
+        }
+        if let Ok(serialized) = serde_json::to_string(&values) {
+            entries.push((key, serialized));
+        }
+    }
+    entries
+}
+
+fn is_sensitive_preference_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "token",
+        "cookie",
+        "password",
+        "secret",
+        "credential",
+        "authorization",
+        "oauth",
+        "session",
+        "api_key",
+        "access_key",
+    ]
+    .iter()
+    .any(|sensitive| key.contains(sensitive))
 }
 
 fn track_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
@@ -639,6 +1037,7 @@ fn track_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         artist: row.get(2)?,
         album: row.get(3)?,
         duration_ms: duration.map(|value| value.max(0) as u64),
+        artwork_url: row.get(5)?,
     })
 }
 
@@ -653,6 +1052,7 @@ mod tests {
             artist: "Example Artist".into(),
             album: Some("After Dark".into()),
             duration_ms: Some(215_000),
+            artwork_url: Some("https://example.invalid/cover.jpg".into()),
         }
     }
 
@@ -777,17 +1177,17 @@ mod tests {
     fn existing_room_v2_library_is_imported_without_changing_room_schema_version() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(
-            "PRAGMA user_version=2;
+            r#"PRAGMA user_version=2;
              CREATE TABLE songs(videoId TEXT PRIMARY KEY,title TEXT,artist TEXT,thumbnailUrl TEXT,durationText TEXT,artistId TEXT,artistsJson TEXT,albumId TEXT,albumName TEXT,isVideo INTEGER,isVideoOrigin INTEGER,setVideoId TEXT);
              CREATE TABLE favorites(videoId TEXT PRIMARY KEY,addedAt INTEGER NOT NULL);
              CREATE TABLE history(videoId TEXT PRIMARY KEY,lastPlayedAt INTEGER NOT NULL,playCount INTEGER NOT NULL);
              CREATE TABLE playlists(playlistId TEXT PRIMARY KEY,title TEXT,createdAt INTEGER,updatedAt INTEGER,localRevision INTEGER);
              CREATE TABLE playlist_songs(playlistId TEXT,videoId TEXT,position INTEGER,PRIMARY KEY(playlistId,videoId));
-             INSERT INTO songs VALUES('yt:one','Night Drive','Example Artist',NULL,'3:35',NULL,NULL,NULL,'After Dark',0,0,NULL);
+             INSERT INTO songs VALUES('yt:one','Night Drive','Example Artist','cover.jpg','3:35','artist-1','[{"id":"artist-1"}]','album-1','After Dark',1,0,'set-1');
              INSERT INTO favorites VALUES('yt:one',100);
              INSERT INTO history VALUES('yt:one',200,4);
              INSERT INTO playlists VALUES('legacy-playlist','Road trip',50,60,1);
-             INSERT INTO playlist_songs VALUES('legacy-playlist','yt:one',0);",
+             INSERT INTO playlist_songs VALUES('legacy-playlist','yt:one',0);"#,
         ).unwrap();
         let db = AudifyDatabase { connection };
         db.migrate().unwrap();
@@ -799,9 +1199,158 @@ mod tests {
         );
         assert!(db.is_favorite(&TrackId("yt:one".into())).unwrap());
         assert_eq!(db.load_history(5).unwrap()[0].1.play_count, 4);
+        let imported_track = db.load_library().unwrap().tracks()[0].clone();
+        assert_eq!(imported_track.artwork_url.as_deref(), Some("cover.jpg"));
+        let metadata = db
+            .load_track_metadata(&TrackId("yt:one".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.artist_id.as_deref(), Some("artist-1"));
+        assert_eq!(
+            metadata.artists_json.as_deref(),
+            Some("[{\"id\":\"artist-1\"}]")
+        );
+        assert_eq!(metadata.album_id.as_deref(), Some("album-1"));
+        assert!(metadata.is_video);
+        assert!(!metadata.is_video_origin);
+        assert_eq!(metadata.set_video_id.as_deref(), Some("set-1"));
         let imported = db.list_playlists().unwrap();
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].name, "Road trip");
         assert_eq!(imported[0].track_ids, vec![TrackId("yt:one".into())]);
+    }
+
+    #[test]
+    fn shared_preferences_search_history_imports_entities_and_addon_queries_once() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let xml = r#"<map>
+            <string name="search_history">[{&quot;id&quot;:&quot;q:lofi&quot;,&quot;title&quot;:&quot;lofi&quot;,&quot;subtitle&quot;:&quot;Search query&quot;,&quot;artworkUrl&quot;:null,&quot;entityType&quot;:&quot;TRACK&quot;,&quot;timestamp&quot;:900},{&quot;id&quot;:&quot;MPSPPshow&quot;,&quot;title&quot;:&quot;Podcast&quot;,&quot;subtitle&quot;:&quot;Show&quot;,&quot;artworkUrl&quot;:null,&quot;entityType&quot;:&quot;TRACK&quot;,&quot;timestamp&quot;:800}]</string>
+            <string name="addon_search_history">[&quot;ambient&quot;,&quot;instrumental&quot;,&quot;ambient&quot;]</string>
+        </map>"#;
+        assert!(db.import_legacy_search_preferences_xml(Some(xml)).unwrap());
+        let entities = db.load_search_history().unwrap();
+        assert_eq!(entities.len(), 2);
+        assert_eq!(entities[0].id, "q:lofi");
+        assert_eq!(entities[1].entity_type, "OTHER");
+        assert_eq!(
+            db.load_search_queries().unwrap(),
+            vec!["ambient", "instrumental"]
+        );
+        assert!(!db.import_legacy_search_preferences_xml(Some(xml)).unwrap());
+        assert_eq!(db.load_search_history().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn missing_shared_preferences_file_does_not_mark_search_import_complete() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        assert!(!db.import_legacy_search_preferences_xml(None).unwrap());
+        assert!(
+            db.import_legacy_search_preferences_xml(Some("<map></map>"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn primitive_settings_import_preserves_values_and_skips_auth_material() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let xml = r#"<map>
+            <string name="theme_mode">dark</string>
+            <boolean name="reduce_dynamic_blur" value="false" />
+            <int name="library_sort_order" value="3" />
+            <string name="search_history">[]</string>
+            <string name="access_token">must-not-be-copied</string>
+            <string name="provider_cookie">must-not-be-copied</string>
+        </map>"#;
+        assert!(
+            db.import_legacy_settings_preferences_xml(Some(xml))
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_setting("theme_mode").unwrap().as_deref(),
+            Some("dark")
+        );
+        assert_eq!(
+            db.get_setting("reduce_dynamic_blur").unwrap().as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            db.get_setting("library_sort_order").unwrap().as_deref(),
+            Some("3")
+        );
+        assert_eq!(db.get_setting("access_token").unwrap(), None);
+        assert_eq!(db.get_setting("provider_cookie").unwrap(), None);
+        assert!(
+            !db.import_legacy_settings_preferences_xml(Some(xml))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn android_app_data_opens_room_database_path_and_imports_shared_preferences_file() {
+        let root = std::env::temp_dir().join(format!(
+            "audify-storage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let files = root.join("files");
+        let shared_prefs = root.join("shared_prefs");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::create_dir_all(&shared_prefs).unwrap();
+        std::fs::write(
+            shared_prefs.join("audify_settings.xml"),
+            "<map><string name=\"theme_mode\">dark</string><string name=\"search_history\">[]</string></map>",
+        ).unwrap();
+
+        let db = AudifyDatabase::open_android_app_data(&files).unwrap();
+        assert!(root.join("databases").join("audify-library.db").exists());
+        assert_eq!(
+            db.import_android_shared_preferences(&files).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            db.get_setting("theme_mode").unwrap().as_deref(),
+            Some("dark")
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_rust_v1_database_adds_artwork_column_and_preserves_library_and_playlists() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "PRAGMA user_version=1;
+             CREATE TABLE tracks(track_id TEXT PRIMARY KEY NOT NULL,title TEXT NOT NULL,artist TEXT NOT NULL,album TEXT,duration_ms INTEGER);
+             CREATE TABLE playlists(id INTEGER PRIMARY KEY,name TEXT NOT NULL,created_at INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE playlist_tracks(playlist_id INTEGER NOT NULL,track_id TEXT NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(playlist_id,position));
+             CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             CREATE TABLE downloads(track_id TEXT PRIMARY KEY,destination TEXT NOT NULL,state TEXT NOT NULL,bytes_downloaded INTEGER NOT NULL DEFAULT 0,total_bytes INTEGER);
+             INSERT INTO tracks VALUES('local:old','Old Track','Artist','Old Album',180000);
+             INSERT INTO playlists VALUES(7,'Old Playlist',100);
+             INSERT INTO playlist_tracks VALUES(7,'local:old',0);
+             INSERT INTO settings VALUES('theme_mode','dark');",
+        ).unwrap();
+        let db = AudifyDatabase { connection };
+        db.migrate().unwrap();
+        assert_eq!(
+            db.connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let tracks = db.load_library().unwrap();
+        assert_eq!(tracks.tracks().len(), 1);
+        assert_eq!(tracks.tracks()[0].title, "Old Track");
+        assert_eq!(tracks.tracks()[0].artwork_url, None);
+        let playlist = db.load_playlist(7).unwrap().unwrap();
+        assert_eq!(playlist.name, "Old Playlist");
+        assert_eq!(playlist.track_ids, vec![TrackId("local:old".into())]);
+        assert_eq!(
+            db.get_setting("theme_mode").unwrap().as_deref(),
+            Some("dark")
+        );
     }
 }

@@ -14,6 +14,9 @@ pub enum AppTab {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AppRoute {
     Search,
+    NowPlaying,
+    PlayerQueue,
+    Lyrics,
     Settings,
     AccountScrobbling,
     Sources,
@@ -244,6 +247,19 @@ mod tests {
         let second = nav.push(AppRoute::Settings);
         assert_eq!(first, second);
         assert_eq!(nav.routes().len(), 1);
+    }
+
+    #[test]
+    fn search_and_now_playing_are_routes_above_the_primary_tabs() {
+        let mut nav = AppNavigator::default();
+        assert_eq!(nav.selected_tab(), AppTab::Home);
+        nav.push(AppRoute::Search);
+        nav.push(AppRoute::NowPlaying);
+        assert_eq!(nav.visible_route(), Some(&AppRoute::NowPlaying));
+        assert_eq!(nav.pop(), BackAction::RoutePopped);
+        assert_eq!(nav.visible_route(), Some(&AppRoute::Search));
+        assert_eq!(nav.pop(), BackAction::RoutePopped);
+        assert_eq!(nav.destination(), AppDestination::Tab(AppTab::Home));
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub struct Track {
     pub artist: String,
     pub album: Option<String>,
     pub duration_ms: Option<u64>,
+    pub artwork_url: Option<String>,
 }
 
 /// Queue identity is distinct from track identity: the same track may occur more than once.
@@ -112,6 +113,7 @@ mod tests {
             artist: "Artist".into(),
             album: None,
             duration_ms: Some(180_000),
+            artwork_url: None,
         };
         let first = QueueEntry {
             occurrence_id: 1,
