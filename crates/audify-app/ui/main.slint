@@ -1,73 +1,536 @@
-﻿import { Button, VerticalBox } from "std-widgets.slint";
+import { HorizontalBox, LineEdit, VerticalBox } from "std-widgets.slint";
 
-export component MainWindow inherits Window {
-    title: "Audify Rust";
-    width: 390px;
-    height: 844px;
-    background: #090909;
+export struct TrackRow {
+    id: string,
+    title: string,
+    artist: string,
+    album: string,
+    duration: string,
+    favorite: bool,
+}
 
-    in-out property <string> track-title: "Your music, in one place";
-    in-out property <string> artist-name: "Audify is being rebuilt in Rust";
-    in-out property <bool> playing: false;
-    callback play-clicked();
-    callback library-clicked();
+export struct ProviderRow {
+    id: string,
+    name: string,
+    configured: bool,
+}
+
+component NavigationItem inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> selected: false;
+    in property <length> item-width: 78px;
+    in property <color> accent-color: #a6c5ff;
+    in property <color> selected-surface-color: #292d35;
+    in property <color> text-color: #a1a3a8;
+    callback activated();
+
+    width: item-width;
+    height: 58px;
+    border-radius: 29px;
+    background: selected ? selected-surface-color : #00000000;
 
     VerticalBox {
-        padding: 24px;
-        spacing: 18px;
-
+        alignment: center;
+        spacing: 1px;
         Text {
-            text: "AUDIFY";
-            color: #ffffff;
-            font-size: 24px;
-            font-weight: 700;
+            text: root.glyph;
+            color: root.selected ? root.accent-color : root.text-color;
+            font-size: 22px;
+            horizontal-alignment: center;
         }
+        Text {
+            text: root.label;
+            color: root.selected ? root.accent-color : root.text-color;
+            font-size: 10px;
+            horizontal-alignment: center;
+        }
+    }
+    TouchArea {
+        x: 0; y: 0; width: root.width; height: root.height;
+        clicked => { root.activated(); }
+    }
+}
+
+component MiniPlayer inherits Rectangle {
+    in property <string> track-title;
+    in property <string> artist-name;
+    in property <bool> playing: false;
+    in property <float> progress: 0;
+    in property <color> surface-color: #191b20;
+    in property <color> outline-color: #303238;
+    in property <color> title-color: #f3f3f5;
+    in property <color> subtitle-color: #a3a5aa;
+    in property <color> accent-color: #a6c5ff;
+    callback expanded();
+    callback play-clicked();
+
+    height: 56px;
+    border-radius: 28px;
+    background: surface-color;
+    border-width: 1px;
+    border-color: outline-color;
+
+    HorizontalBox {
+        padding: 8px;
+        spacing: 10px;
+        Rectangle {
+            width: 40px;
+            height: 40px;
+            border-radius: 8px;
+            background: root.outline-color;
+            Text {
+                text: "♪";
+                color: root.title-color;
+                font-size: 22px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        VerticalBox {
+            vertical-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.track-title;
+                color: root.title-color;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.artist-name;
+                color: root.subtitle-color;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            width: 40px;
+            height: 40px;
+            border-radius: 20px;
+            background: root.outline-color;
+            Text {
+                text: root.playing ? "Ⅱ" : "▶";
+                color: root.title-color;
+                font-size: 17px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                x: 0; y: 0; width: parent.width; height: parent.height;
+                clicked => { root.play-clicked(); }
+            }
+        }
+    }
+    Rectangle {
+        x: 0;
+        y: root.height - 2px;
+        width: root.width * root.progress;
+        height: 2px;
+        background: root.accent-color;
+    }
+    TouchArea {
+        x: 0; y: 0; width: root.width; height: root.height;
+        clicked => { root.expanded(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Audify";
+    width: 390px;
+    height: 844px;
+    background: app-background;
+
+    in-out property <string> selected-tab: "Home";
+    in-out property <string> current-route: "";
+    in-out property <string> empty-state: "";
+    in-out property <bool> loading: false;
+    in-out property <bool> show-listen-together: false;
+    in-out property <bool> player-visible: false;
+    in-out property <[TrackRow]> library-items: [];
+    in-out property <[TrackRow]> search-results: [];
+    in-out property <[TrackRow]> recent-items: [];
+    in-out property <[ProviderRow]> provider-items: [];
+    in-out property <string> search-query: "";
+    in-out property <bool> playing: false;
+    in-out property <string> track-title: "";
+    in-out property <string> artist-name: "";
+    in-out property <float> playback-progress: 0;
+    in-out property <color> app-background: #0d0e11;
+    in-out property <color> app-surface: #191b20;
+    in-out property <color> app-accent: #a6c5ff;
+    in-out property <color> app-text: #f4f4f6;
+    in-out property <color> app-muted-text: #9699a1;
+    in-out property <color> app-selected-surface: #292d35;
+
+    callback tab-selected(string);
+    callback search-clicked();
+    callback back-clicked();
+    callback player-expand-clicked();
+    callback play-clicked();
+    callback listen-together-clicked();
+    callback favorite-clicked(string);
+    callback search-changed(string);
+    callback search-submitted(string);
+
+    VerticalBox {
+        padding: 0px;
+        spacing: 0px;
 
         Rectangle {
-            background: #171717;
-            border-radius: 18px;
-            min-height: 420px;
-            VerticalBox {
-                alignment: center;
+            height: 64px;
+            background: root.app-background;
+            HorizontalBox {
+                padding-left: 20px;
+                padding-right: 16px;
                 spacing: 12px;
                 Text {
-                    text: "RUST EDITION";
-                    color: #a3a3a3;
-                    font-size: 12px;
-                    horizontal-alignment: center;
+                    text: "AUDIFY";
+                    color: root.app-text;
+                    font-size: 20px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
                 }
-                Text {
-                    text: root.track-title;
-                    color: #ffffff;
-                    font-size: 22px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: root.artist-name;
-                    color: #a3a3a3;
-                    font-size: 14px;
-                    horizontal-alignment: center;
+                Rectangle {
+                    width: 42px;
+                    height: 42px;
+                    border-radius: 21px;
+                    background: root.app-surface;
+                    Text {
+                        text: "⌕";
+                        color: root.app-text;
+                        font-size: 28px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        x: 0; y: 0; width: parent.width; height: parent.height;
+                        clicked => { root.search-clicked(); }
+                    }
                 }
             }
         }
 
-        Button {
-            text: root.playing ? "Pause" : "Play";
-            clicked => { root.play-clicked(); }
+        Rectangle {
+            vertical-stretch: 1;
+            background: root.app-background;
+            VerticalBox {
+                padding: 22px;
+                spacing: 12px;
+                HorizontalBox {
+                    spacing: 8px;
+                    if root.current-route != "" : Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 17px;
+                        background: root.app-surface;
+                        Text {
+                            text: "‹";
+                            color: root.app-text;
+                            font-size: 26px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            x: 0; y: 0; width: parent.width; height: parent.height;
+                            clicked => { root.back-clicked(); }
+                        }
+                    }
+                    Text {
+                        text: root.current-route != "" ? root.current-route : root.selected-tab;
+                        color: root.app-text;
+                        font-size: 28px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.loading : VerticalBox {
+                    spacing: 12px;
+                    Rectangle { height: 112px; border-radius: 16px; background: root.app-surface; }
+                    Rectangle { height: 18px; width: 55%; border-radius: 9px; background: root.app-surface; }
+                    Rectangle { height: 82px; border-radius: 14px; background: root.app-surface; }
+                }
+                if !root.loading && root.empty-state != "" : Text {
+                    text: root.empty-state;
+                    color: root.app-muted-text;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                if root.current-route == "" && root.selected-tab == "Library" : VerticalBox {
+                    spacing: 10px;
+                    Text {
+                        text: "Your music";
+                        color: root.app-text;
+                        font-size: 21px;
+                        font-weight: 650;
+                    }
+                    if root.library-items.length == 0 : Text {
+                        text: "Your library is empty. Add music to see it here.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    VerticalBox {
+                        for track[index] in root.library-items : Rectangle {
+                            height: 62px;
+                            background: Math.mod(index, 2) == 0 ? #00000000 : #ffffff08;
+                            HorizontalBox {
+                                padding-left: 10px;
+                                padding-right: 4px;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 42px;
+                                    height: 42px;
+                                    border-radius: 7px;
+                                    background: root.app-selected-surface;
+                                    Text {
+                                        text: "♪";
+                                        color: root.app-muted-text;
+                                        font-size: 21px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                VerticalBox {
+                                    vertical-stretch: 1;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    Text {
+                                        text: track.title;
+                                        color: root.app-text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: track.artist + (track.album != "" ? " · " + track.album : "");
+                                        color: root.app-muted-text;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 40px;
+                                    height: 42px;
+                                    Text {
+                                        text: track.favorite ? "♥" : "♡";
+                                        color: track.favorite ? root.app-accent : root.app-muted-text;
+                                        font-size: 20px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea {
+                                        x: 0; y: 0; width: parent.width; height: parent.height;
+                                        clicked => { root.favorite-clicked(track.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.current-route == "" && root.selected-tab == "Home" : VerticalBox {
+                    spacing: 12px;
+                    Text {
+                        text: "Listen now";
+                        color: root.app-text;
+                        font-size: 21px;
+                        font-weight: 650;
+                    }
+                    Text {
+                        text: "Pick up where you left off.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    Text {
+                        text: "Recently played";
+                        color: root.app-text;
+                        font-size: 17px;
+                        font-weight: 650;
+                    }
+                    if root.recent-items.length == 0 : Text {
+                        text: "Your listening history will appear here.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    VerticalBox {
+                        for track[index] in root.recent-items : Rectangle {
+                            height: 56px;
+                            HorizontalBox {
+                                padding-left: 8px;
+                                spacing: 10px;
+                                VerticalBox {
+                                    vertical-stretch: 1;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                    Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.current-route == "" && root.selected-tab == "Explore" : VerticalBox {
+                    spacing: 12px;
+                    Text {
+                        text: "Explore";
+                        color: root.app-text;
+                        font-size: 21px;
+                        font-weight: 650;
+                    }
+                    Text {
+                        text: "Music sources";
+                        color: root.app-text;
+                        font-size: 17px;
+                        font-weight: 650;
+                    }
+                    if root.provider-items.length == 0 : Text {
+                        text: "No music sources are configured yet.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    VerticalBox {
+                        for provider in root.provider-items : Rectangle {
+                            height: 54px;
+                            HorizontalBox {
+                                padding-left: 10px;
+                                spacing: 10px;
+                                VerticalBox {
+                                    vertical-stretch: 1;
+                                    alignment: center;
+                                    Text { text: provider.name; color: root.app-text; font-size: 14px; font-weight: 600; }
+                                    Text { text: provider.configured ? "Configured" : "Not configured"; color: root.app-muted-text; font-size: 11px; }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.current-route == "Search" : VerticalBox {
+                    spacing: 10px;
+                    LineEdit {
+                        text <=> root.search-query;
+                        placeholder-text: "Search your library";
+                        edited => { root.search-changed(self.text); }
+                        accepted => { root.search-submitted(self.text); }
+                    }
+                    if root.search-results.length == 0 : Text {
+                        text: root.search-query == "" ? "Search your saved music" : "No matching local tracks";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    VerticalBox {
+                        for track[index] in root.search-results : Rectangle {
+                            height: 58px;
+                            HorizontalBox {
+                                padding-left: 8px;
+                                spacing: 10px;
+                                VerticalBox {
+                                    vertical-stretch: 1;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                    Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                                }
+                                Rectangle {
+                                    width: 40px;
+                                    Text {
+                                        text: track.favorite ? "♥" : "♡";
+                                        color: track.favorite ? root.app-accent : root.app-muted-text;
+                                        font-size: 20px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea {
+                                        x: 0; y: 0; width: parent.width; height: parent.height;
+                                        clicked => { root.favorite-clicked(track.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Button {
-            text: "Open library";
-            clicked => { root.library-clicked(); }
+
+        if root.player-visible : Rectangle {
+            height: 64px;
+            background: root.app-background;
+            HorizontalBox {
+                padding-left: 12px;
+                padding-right: 12px;
+                MiniPlayer {
+                    width: parent.width - 24px;
+                    track-title: root.track-title;
+                    artist-name: root.artist-name;
+                    playing: root.playing;
+                    progress: root.playback-progress;
+                    surface-color: root.app-surface;
+                    outline-color: root.app-selected-surface;
+                    title-color: root.app-text;
+                    subtitle-color: root.app-muted-text;
+                    accent-color: root.app-accent;
+                    expanded => { root.player-expand-clicked(); }
+                    play-clicked => { root.play-clicked(); }
+                }
+            }
         }
-        Text {
-            text: "Foundation build · playback engine not connected yet";
-            color: #737373;
-            font-size: 11px;
-            horizontal-alignment: center;
-            wrap: word-wrap;
+
+        Rectangle {
+            height: 78px;
+            background: root.app-background;
+            HorizontalBox {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                NavigationItem {
+                    label: "Home"; glyph: "⌂";
+                    selected: root.current-route == "" && root.selected-tab == "Home";
+                    item-width: root.show-listen-together ? 62px : 78px;
+                    accent-color: root.app-accent;
+                    selected-surface-color: root.app-selected-surface;
+                    text-color: root.app-muted-text;
+                    activated => { root.tab-selected("Home"); }
+                }
+                NavigationItem {
+                    label: "Explore"; glyph: "✧";
+                    selected: root.current-route == "" && root.selected-tab == "Explore";
+                    item-width: root.show-listen-together ? 62px : 78px;
+                    accent-color: root.app-accent;
+                    selected-surface-color: root.app-selected-surface;
+                    text-color: root.app-muted-text;
+                    activated => { root.tab-selected("Explore"); }
+                }
+                NavigationItem {
+                    label: "Library"; glyph: "▤";
+                    selected: root.current-route == "" && root.selected-tab == "Library";
+                    item-width: root.show-listen-together ? 62px : 78px;
+                    accent-color: root.app-accent;
+                    selected-surface-color: root.app-selected-surface;
+                    text-color: root.app-muted-text;
+                    activated => { root.tab-selected("Library"); }
+                }
+                if root.show-listen-together : NavigationItem {
+                    label: "Together"; glyph: "⇄";
+                    selected: root.current-route == "Listen Together";
+                    item-width: 62px;
+                    accent-color: root.app-accent;
+                    selected-surface-color: root.app-selected-surface;
+                    text-color: root.app-muted-text;
+                    activated => { root.listen-together-clicked(); }
+                }
+                NavigationItem {
+                    label: "Settings"; glyph: "⚙";
+                    selected: root.current-route == "" && root.selected-tab == "Settings";
+                    item-width: root.show-listen-together ? 62px : 78px;
+                    accent-color: root.app-accent;
+                    selected-surface-color: root.app-selected-surface;
+                    text-color: root.app-muted-text;
+                    activated => { root.tab-selected("Settings"); }
+                }
+            }
         }
     }
 }
-

@@ -1,35 +1,262 @@
-pub use audify_core::{AppDestination, AppNavigator, AppRoute, AppTab, BackAction};
-pub use audify_playback::PlaybackSession;
-use slint::ComponentHandle;
+use audify_core::{AppDestination, AppRoute, AppTab, Track, TrackId};
+use audify_runtime::AppRuntime;
+use audify_storage::AudifyDatabase;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 slint::include_modules!();
 
-fn run_ui() -> Result<(), slint::PlatformError> {
+fn run_ui(database: Option<AudifyDatabase>) -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
-    let weak = window.as_weak();
+    let database = database
+        .unwrap_or_else(|| AudifyDatabase::in_memory().expect("failed to open preview database"));
+    let runtime = Rc::new(RefCell::new(
+        AppRuntime::new(database).expect("failed to initialize Audify runtime"),
+    ));
 
-    window.on_play_clicked(move || {
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_tab_selected(move |tab| {
+        let tab = match tab.as_str() {
+            "Home" => AppTab::Home,
+            "Explore" => AppTab::Explore,
+            "Library" => AppTab::Library,
+            "Settings" => AppTab::Settings,
+            _ => return,
+        };
+        app.borrow_mut().select_tab(tab);
         if let Some(window) = weak.upgrade() {
-            let next = !window.get_playing();
-            window.set_playing(next);
+            sync_navigation(&window, &app.borrow());
         }
     });
 
-    window.on_library_clicked(|| {
-        // The library route is wired when the Rust navigation/domain slice lands.
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_search_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::Search);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
     });
 
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_search_changed(move |query| {
+        let app = app.borrow();
+        let Ok(results) = app.search_library(query.as_str()) else {
+            return;
+        };
+        let Ok(state) = app.view_state() else {
+            return;
+        };
+        if let Some(window) = weak.upgrade() {
+            window.set_search_results(track_rows(&results, &state.favorites));
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_search_submitted(move |query| {
+        let app = app.borrow();
+        let _ = app.record_search_query(query.as_str(), now_ms());
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_favorite_clicked(move |track_id| {
+        let app = app.borrow();
+        let _ = app.toggle_favorite(&TrackId(track_id.to_string()), now_ms());
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_back_clicked(move || {
+        app.borrow_mut().back();
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_listen_together_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::ListenTogether);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_player_expand_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::NowPlaying);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_play_clicked(move || {
+        let mut app = app.borrow_mut();
+        if app.playback().is_playing() {
+            let _ = app.pause();
+        } else if app.playback().is_paused() {
+            let _ = app.resume();
+        }
+        if let Some(window) = weak.upgrade() {
+            if let Ok(state) = app.view_state() {
+                window.set_playing(state.is_playing);
+            }
+        }
+    });
+
+    sync_navigation(&window, &runtime.borrow());
     window.run()
+}
+
+fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
+    let Ok(state) = runtime.view_state() else {
+        window.set_empty_state("Unable to load your library.".into());
+        return;
+    };
+    window.set_selected_tab(state.selected_tab.to_string().into());
+    let route = match &state.destination {
+        AppDestination::Tab(_) => String::new(),
+        AppDestination::Route(entry) => route_label(&entry.route),
+        AppDestination::Release { .. } => "Release".into(),
+    };
+    window.set_current_route(route.into());
+    window.set_show_listen_together(runtime.show_listen_together_tab().unwrap_or(false));
+    window.set_library_items(track_rows(&state.library, &state.favorites));
+    let recent_tracks: Vec<Track> = state
+        .history
+        .iter()
+        .map(|(track, _)| track.clone())
+        .collect();
+    window.set_recent_items(track_rows(&recent_tracks, &state.favorites));
+    let providers = state
+        .providers
+        .iter()
+        .map(|provider| ProviderRow {
+            id: SharedString::from(provider.id.as_str()),
+            name: SharedString::from(provider.name.as_str()),
+            configured: provider.configured,
+        })
+        .collect::<Vec<_>>();
+    window.set_provider_items(ModelRc::new(VecModel::from(providers)));
+    let search_results = runtime
+        .search_library(window.get_search_query().as_str())
+        .unwrap_or_default();
+    window.set_search_results(track_rows(&search_results, &state.favorites));
+    window.set_player_visible(state.current_track.is_some());
+    if let Some(track) = state.current_track {
+        window.set_track_title(track.title.into());
+        window.set_artist_name(track.artist.into());
+        window.set_playing(state.is_playing);
+        let progress = track
+            .duration_ms
+            .filter(|duration| *duration > 0)
+            .map_or(0.0, |duration| {
+                (state.position_ms as f32 / duration as f32).clamp(0.0, 1.0)
+            });
+        window.set_playback_progress(progress);
+    }
+    window.set_loading(false);
+}
+
+fn track_rows(tracks: &[Track], favorites: &[Track]) -> ModelRc<TrackRow> {
+    let favorite_ids: std::collections::HashSet<&str> =
+        favorites.iter().map(|track| track.id.0.as_str()).collect();
+    let rows = tracks
+        .iter()
+        .map(|track| TrackRow {
+            id: SharedString::from(track.id.0.as_str()),
+            title: SharedString::from(track.title.as_str()),
+            artist: SharedString::from(track.artist.as_str()),
+            album: SharedString::from(track.album.as_deref().unwrap_or_default()),
+            duration: SharedString::from(format_duration(track.duration_ms)),
+            favorite: favorite_ids.contains(track.id.0.as_str()),
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn format_duration(duration_ms: Option<u64>) -> String {
+    let Some(duration_ms) = duration_ms else {
+        return String::new();
+    };
+    let total_seconds = duration_ms / 1000;
+    format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(u64::MAX as u128) as u64
+        })
+}
+
+fn route_label(route: &AppRoute) -> String {
+    match route {
+        AppRoute::Search => "Search".into(),
+        AppRoute::NowPlaying => "Now Playing".into(),
+        AppRoute::PlayerQueue => "Queue".into(),
+        AppRoute::Lyrics => "Lyrics".into(),
+        AppRoute::Settings => "Settings".into(),
+        AppRoute::AccountScrobbling => "Account & Scrobbling".into(),
+        AppRoute::Sources => "Sources".into(),
+        AppRoute::WearOs => "Wear OS".into(),
+        AppRoute::ListenTogether => "Listen Together".into(),
+        AppRoute::Equalizer => "Equalizer".into(),
+        AppRoute::Replay => "Replay".into(),
+        AppRoute::History => "History".into(),
+        AppRoute::Discord => "Discord".into(),
+        AppRoute::Spotify => "Spotify".into(),
+        AppRoute::Downloads => "Downloads".into(),
+        AppRoute::SmartPlaylists => "Smart Playlists".into(),
+        AppRoute::SmartPlaylistCreate => "Create Smart Playlist".into(),
+        AppRoute::SmartPlaylistDetail { .. } => "Smart Playlist".into(),
+        AppRoute::Podcasts { .. } => "Podcasts".into(),
+        AppRoute::LibraryShowAll { .. } => "Library".into(),
+        AppRoute::ArtistShelf { .. } => "Artist".into(),
+        AppRoute::Moods => "Moods".into(),
+        AppRoute::SettingsSection { category } => category.clone(),
+        AppRoute::SettingsChoice { choice } => choice.clone(),
+        AppRoute::EqualizerPresets => "Equalizer Presets".into(),
+    }
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: slint::android::AndroidApp) {
+    let Some(internal_data_path) = app.internal_data_path() else {
+        eprintln!("Audify: Android did not provide an internal data directory");
+        return;
+    };
+    let database = match AudifyDatabase::open_android_app_data(&internal_data_path) {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("Audify: failed to open compatible library database: {error:?}");
+            return;
+        }
+    };
+    if let Err(error) = database.import_android_shared_preferences(&internal_data_path) {
+        eprintln!("Audify: legacy preferences import failed: {error:?}");
+    }
     slint::android::init(app).expect("failed to initialize Slint Android backend");
-    run_ui().expect("Audify Rust UI failed");
+    run_ui(Some(database)).expect("Audify Rust UI failed");
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn main() -> Result<(), slint::PlatformError> {
-    run_ui()
+    run_ui(None)
 }

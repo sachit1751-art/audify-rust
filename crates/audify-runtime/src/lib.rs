@@ -1,13 +1,15 @@
 use std::{
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use audify_core::{
     AppDestination, AppNavigator, AppRoute, AppTab, BackAction, LyricLine, LyricsTimeline,
-    QueueEntry, Track, TrackId,
+    MusicProvider, ProviderError, QueueEntry, StreamVariant, Track, TrackId,
 };
 use audify_playback::{PlaybackSession, RepeatMode};
+use audify_providers::{ProviderInfo, ProviderManager};
 use audify_storage::{
     AudifyDatabase, HistoryRecord, PersistedPlaybackState, Playlist, SearchHistoryRecord,
     StorageError,
@@ -17,6 +19,7 @@ use audify_storage::{
 pub enum RuntimeError {
     Storage(StorageError),
     Audio(audify_playback::AudioError),
+    Provider(ProviderError),
     MissingTrack(TrackId),
 }
 
@@ -29,6 +32,12 @@ impl From<StorageError> for RuntimeError {
 impl From<audify_playback::AudioError> for RuntimeError {
     fn from(value: audify_playback::AudioError) -> Self {
         Self::Audio(value)
+    }
+}
+
+impl From<ProviderError> for RuntimeError {
+    fn from(value: ProviderError) -> Self {
+        Self::Provider(value)
     }
 }
 
@@ -53,6 +62,7 @@ pub struct AppViewState {
     pub active_lyric_index: Option<usize>,
     pub lyrics_offset_ms: i64,
     pub lyrics_speed_percent: i16,
+    pub providers: Vec<ProviderInfo>,
 }
 
 /// Owns the persistent database, navigation state and playback session on the UI thread.
@@ -61,6 +71,7 @@ pub struct AppRuntime {
     database: AudifyDatabase,
     navigator: AppNavigator,
     playback: PlaybackSession,
+    providers: ProviderManager,
     playback_speed: f32,
     restored_track_id: Option<TrackId>,
     restored_position_ms: u64,
@@ -97,6 +108,7 @@ impl AppRuntime {
             database,
             navigator: AppNavigator::default(),
             playback,
+            providers: ProviderManager::new(),
             playback_speed: if playback_speed.is_finite() && (0.5..=2.0).contains(&playback_speed) {
                 playback_speed
             } else {
@@ -116,6 +128,33 @@ impl AppRuntime {
     }
     pub fn playback(&self) -> &PlaybackSession {
         &self.playback
+    }
+    pub fn providers(&self) -> &ProviderManager {
+        &self.providers
+    }
+    pub fn register_provider(&mut self, provider: Arc<dyn MusicProvider>) {
+        self.providers.register(provider);
+    }
+
+    pub async fn search_provider(
+        &self,
+        provider_id: &str,
+        query: &str,
+    ) -> RuntimeResult<Vec<Track>> {
+        let tracks = self.providers.search(provider_id, query).await?;
+        for track in &tracks {
+            self.database.save_track(track)?;
+        }
+        self.database.record_search_query(query, now_ms())?;
+        Ok(tracks)
+    }
+
+    pub async fn resolve_stream(&self, track: &Track) -> RuntimeResult<Vec<StreamVariant>> {
+        Ok(self.providers.resolve_stream(track).await?)
+    }
+
+    pub async fn resolve_artwork(&self, track: &Track) -> RuntimeResult<Option<String>> {
+        Ok(self.providers.resolve_artwork(track).await?)
     }
 
     pub fn select_tab(&mut self, tab: AppTab) {
@@ -320,6 +359,7 @@ impl AppRuntime {
             active_lyric_index: self.lyrics.active_line_index(position_ms),
             lyrics_offset_ms: self.lyrics.offset_ms(),
             lyrics_speed_percent: self.lyrics.speed_percent(),
+            providers: self.providers.providers(),
         })
     }
 
@@ -386,6 +426,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audify_providers::{SubsonicConfig, SubsonicProvider};
     use std::time::Duration;
 
     fn track(id: &str) -> Track {
@@ -506,6 +547,22 @@ mod tests {
         assert_eq!(app.search_library("test album").unwrap().len(), 1);
         assert!(app.search_library("missing").unwrap().is_empty());
         assert!(app.search_library("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn registered_provider_status_is_exposed_to_the_app_view() {
+        let mut app = runtime();
+        let provider = SubsonicProvider::new(SubsonicConfig::new(
+            "https://music.example.invalid",
+            "user",
+            "secret",
+        ))
+        .unwrap();
+        app.register_provider(Arc::new(provider));
+        let view = app.view_state().unwrap();
+        assert_eq!(view.providers.len(), 1);
+        assert_eq!(view.providers[0].id, "subsonic");
+        assert!(view.providers[0].configured);
     }
 
     #[test]

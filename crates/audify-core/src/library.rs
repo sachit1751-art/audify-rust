@@ -59,17 +59,25 @@ pub struct StreamVariant {
 pub enum ProviderError {
     Unavailable,
     AuthenticationRequired,
+    InvalidCredentials,
     RateLimited { retry_after_ms: Option<u64> },
     Unsupported,
     Network(String),
     InvalidResponse(String),
+    HttpStatus(u16),
 }
 
 /// Provider implementations are responsible for service-specific authentication and request policy.
+#[async_trait::async_trait]
 pub trait MusicProvider: Send + Sync {
     fn provider_id(&self) -> &'static str;
-    fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError>;
-    fn resolve_stream(&self, track: &Track) -> Result<Vec<StreamVariant>, ProviderError>;
+    fn display_name(&self) -> &'static str;
+    fn is_configured(&self) -> bool;
+    async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError>;
+    async fn resolve_stream(&self, track: &Track) -> Result<Vec<StreamVariant>, ProviderError>;
+    async fn resolve_artwork(&self, track: &Track) -> Result<Option<String>, ProviderError> {
+        Ok(track.artwork_url.clone())
+    }
 }
 
 #[cfg(test)]

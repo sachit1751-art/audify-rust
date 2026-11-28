@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 audify-core.workspace = true
 audify-playback.workspace = true
+audify-providers.workspace = true
 audify-storage.workspace = true
