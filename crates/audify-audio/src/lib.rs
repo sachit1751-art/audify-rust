@@ -90,6 +90,13 @@ impl AudioEngine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AudioError> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
+        Self::open_file(file, &path)
+    }
+
+    /// Opens an already-authorized file descriptor, such as one detached from Android's
+    /// `ContentResolver`. `source_hint` is used only for decoder format hints.
+    pub fn open_file(file: File, source_hint: impl AsRef<Path>) -> Result<Self, AudioError> {
+        let path = source_hint.as_ref().to_path_buf();
         let (mut format, mut decoder, track_id, input_rate, input_channels) =
             open_decoder(file, &path)?;
         let (mut producer, consumer) = RingBuffer::new(RING_CAPACITY);

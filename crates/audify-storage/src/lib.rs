@@ -77,6 +77,13 @@ pub struct TrackProviderMetadata {
     pub set_video_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackSource {
+    pub track_id: TrackId,
+    pub uri: String,
+    pub source_type: String,
+}
+
 /// SQLite persistence boundary. Signed stream URLs and provider credentials are deliberately excluded.
 pub struct AudifyDatabase {
     connection: Connection,
@@ -175,6 +182,11 @@ impl AudifyDatabase {
                  is_video INTEGER NOT NULL DEFAULT 0,
                  is_video_origin INTEGER NOT NULL DEFAULT 0,
                  set_video_id TEXT
+             );
+             CREATE TABLE IF NOT EXISTS rust_track_sources (
+                 track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
+                 uri TEXT NOT NULL,
+                 source_type TEXT NOT NULL CHECK(source_type IN ('content_uri','file_path'))
              );
              CREATE TABLE IF NOT EXISTS rust_history (
                  track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
@@ -357,6 +369,42 @@ impl AudifyDatabase {
             params![track.id.0, track.title, track.artist, track.album, duration, track.artwork_url],
         )?;
         Ok(())
+    }
+
+    /// Stores a stable local source locator separately from display metadata.
+    /// Content URIs are persisted verbatim; signed provider stream URLs are not accepted.
+    pub fn save_track_source(&self, source: &TrackSource) -> StorageResult<()> {
+        let valid = match source.source_type.as_str() {
+            "content_uri" => source.uri.starts_with("content://"),
+            "file_path" => !source.uri.trim().is_empty(),
+            _ => false,
+        };
+        if !valid {
+            return Err(StorageError::InvalidValue("invalid local track source"));
+        }
+        self.connection.execute(
+            "INSERT INTO rust_track_sources(track_id,uri,source_type) VALUES(?1,?2,?3)
+             ON CONFLICT(track_id) DO UPDATE SET uri=excluded.uri,source_type=excluded.source_type",
+            params![source.track_id.0, source.uri, source.source_type],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_track_source(&self, track_id: &TrackId) -> StorageResult<Option<TrackSource>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT uri,source_type FROM rust_track_sources WHERE track_id=?1",
+                [&track_id.0],
+                |row| {
+                    Ok(TrackSource {
+                        track_id: track_id.clone(),
+                        uri: row.get(0)?,
+                        source_type: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn load_track_metadata(
@@ -1149,6 +1197,31 @@ mod tests {
         };
         db.save_playback_state(&state).unwrap();
         assert_eq!(db.load_playback_state().unwrap(), Some(state));
+    }
+
+    #[test]
+    fn local_content_uri_source_round_trips_and_rejects_provider_stream_urls() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let mut track = sample_track();
+        track.id = TrackId("local:media:42".into());
+        db.save_track(&track).unwrap();
+        let source = TrackSource {
+            track_id: track.id.clone(),
+            uri: "content://media/external/audio/media/42".into(),
+            source_type: "content_uri".into(),
+        };
+        db.save_track_source(&source).unwrap();
+        assert_eq!(db.load_track_source(&track.id).unwrap(), Some(source));
+
+        let signed_stream = TrackSource {
+            track_id: track.id.clone(),
+            uri: "https://provider.example/stream?token=secret".into(),
+            source_type: "content_uri".into(),
+        };
+        assert!(matches!(
+            db.save_track_source(&signed_stream),
+            Err(StorageError::InvalidValue(_))
+        ));
     }
 
     #[test]

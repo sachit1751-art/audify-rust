@@ -14,6 +14,14 @@ audify-playback.workspace = true
 audify-runtime.workspace = true
 audify-storage.workspace = true
 slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "renderer-skia", "accessibility", "compat-1-2", "image-default-formats", "std"] }
+jni = "0.21.1"
+
+[package.metadata.android]
+package = "com.music.audify"
+apk_name = "Audify"
+min_sdk_version = 26
+target_sdk_version = 35
+build_targets = ["aarch64-linux-android", "x86_64-linux-android", "armv7-linux-androideabi"]
 
 [build-dependencies]
 slint-build = "=1.19.1"

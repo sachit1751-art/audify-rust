@@ -1,4 +1,4 @@
-import { HorizontalBox, LineEdit, VerticalBox } from "std-widgets.slint";
+import { Button, HorizontalBox, LineEdit, VerticalBox } from "std-widgets.slint";
 
 export struct TrackRow {
     id: string,
@@ -153,6 +153,7 @@ export component MainWindow inherits Window {
     in-out property <[TrackRow]> recent-items: [];
     in-out property <[ProviderRow]> provider-items: [];
     in-out property <string> search-query: "";
+    in-out property <string> scan-status: "";
     in-out property <bool> playing: false;
     in-out property <string> track-title: "";
     in-out property <string> artist-name: "";
@@ -171,8 +172,10 @@ export component MainWindow inherits Window {
     callback play-clicked();
     callback listen-together-clicked();
     callback favorite-clicked(string);
+    callback track-selected(string);
     callback search-changed(string);
     callback search-submitted(string);
+    callback scan-library-clicked();
 
     VerticalBox {
         padding: 0px;
@@ -260,12 +263,21 @@ export component MainWindow inherits Window {
                 }
                 if root.current-route == "" && root.selected-tab == "Library" : VerticalBox {
                     spacing: 10px;
-                    Text {
-                        text: "Your music";
-                        color: root.app-text;
-                        font-size: 21px;
-                        font-weight: 650;
+                    HorizontalBox {
+                        alignment: center;
+                        Text {
+                            text: "Your music";
+                            color: root.app-text;
+                            font-size: 21px;
+                            font-weight: 650;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "Scan device";
+                            clicked => { root.scan-library-clicked(); }
+                        }
                     }
+                    if root.scan-status != "" : Text { text: root.scan-status; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
                     if root.library-items.length == 0 : Text {
                         text: "Your library is empty. Add music to see it here.";
                         color: root.app-muted-text;
@@ -311,6 +323,7 @@ export component MainWindow inherits Window {
                                         overflow: elide;
                                     }
                                 }
+                                Button { text: "Play"; clicked => { root.track-selected(track.id); } }
                                 Rectangle {
                                     width: 40px;
                                     height: 42px;
@@ -321,8 +334,8 @@ export component MainWindow inherits Window {
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
-                                    TouchArea {
-                                        x: 0; y: 0; width: parent.width; height: parent.height;
+                                    Button {
+                                        text: track.favorite ? "♥" : "♡";
                                         clicked => { root.favorite-clicked(track.id); }
                                     }
                                 }
@@ -367,6 +380,7 @@ export component MainWindow inherits Window {
                                     Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
                                     Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
                                 }
+                                Button { text: "Play"; clicked => { root.track-selected(track.id); } }
                             }
                         }
                     }
@@ -432,6 +446,7 @@ export component MainWindow inherits Window {
                                     Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
                                     Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
                                 }
+                                Button { text: "Play"; clicked => { root.track-selected(track.id); } }
                                 Rectangle {
                                     width: 40px;
                                     Text {
@@ -441,10 +456,7 @@ export component MainWindow inherits Window {
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
-                                    TouchArea {
-                                        x: 0; y: 0; width: parent.width; height: parent.height;
-                                        clicked => { root.favorite-clicked(track.id); }
-                                    }
+                                    TouchArea { width: parent.width; height: parent.height; clicked => { root.favorite-clicked(track.id); } }
                                 }
                             }
                         }

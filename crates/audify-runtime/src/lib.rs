@@ -1,4 +1,5 @@
 use std::{
+    fs::File,
     path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -265,6 +266,21 @@ impl AppRuntime {
     pub fn play_local(&mut self, track_id: &TrackId, path: impl AsRef<Path>) -> RuntimeResult<u64> {
         let occurrence = self.enqueue_local(track_id, path)?;
         self.playback.play_occurrence(occurrence)?;
+        self.restored_track_id = Some(track_id.clone());
+        self.restored_position_ms = 0;
+        self.database.record_play(track_id, now_ms())?;
+        self.persist_playback_state()?;
+        Ok(occurrence)
+    }
+
+    /// Plays a local library item using a descriptor opened through Android MediaStore/SAF.
+    pub fn play_local_file(&mut self, track_id: &TrackId, file: File) -> RuntimeResult<u64> {
+        let track = self
+            .database
+            .load_track(track_id)?
+            .ok_or_else(|| RuntimeError::MissingTrack(track_id.clone()))?;
+        let occurrence = self.playback.enqueue_local(track, "content-uri");
+        self.playback.play_occurrence_with_file(occurrence, file)?;
         self.restored_track_id = Some(track_id.clone());
         self.restored_position_ms = 0;
         self.database.record_play(track_id, now_ms())?;

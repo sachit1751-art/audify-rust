@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fs::File,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -115,6 +116,33 @@ impl PlaybackSession {
             AudioError::UnsupportedInput("queue item has no local-file source".into())
         })?;
         let engine = AudioEngine::open(path)?;
+        self.stop();
+        if !self.queue.select(occurrence_id) {
+            return Err(AudioError::UnsupportedInput(
+                "queue occurrence no longer exists".into(),
+            ));
+        }
+        self.engine = Some(engine);
+        Ok(())
+    }
+
+    /// Starts a queued occurrence from an already-open descriptor (Android SAF/MediaStore).
+    pub fn play_occurrence_with_file(
+        &mut self,
+        occurrence_id: u64,
+        file: File,
+    ) -> Result<(), AudioError> {
+        if !self
+            .queue
+            .entries()
+            .iter()
+            .any(|entry| entry.occurrence_id == occurrence_id)
+        {
+            return Err(AudioError::UnsupportedInput(
+                "queue occurrence no longer exists".into(),
+            ));
+        }
+        let engine = AudioEngine::open_file(file, "content-uri")?;
         self.stop();
         if !self.queue.select(occurrence_id) {
             return Err(AudioError::UnsupportedInput(

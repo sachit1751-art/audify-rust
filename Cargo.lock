@@ -517,6 +517,7 @@ dependencies = [
  "audify-playback",
  "audify-runtime",
  "audify-storage",
+ "jni 0.21.1",
  "slint",
  "slint-build",
 ]

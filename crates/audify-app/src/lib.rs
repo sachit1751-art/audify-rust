@@ -5,9 +5,20 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[cfg(target_os = "android")]
+mod android_media;
+
+#[cfg(target_os = "android")]
+type PlatformApp = slint::android::AndroidApp;
+#[cfg(not(target_os = "android"))]
+type PlatformApp = ();
+
 slint::include_modules!();
 
-fn run_ui(database: Option<AudifyDatabase>) -> Result<(), slint::PlatformError> {
+fn run_ui(
+    database: Option<AudifyDatabase>,
+    platform_app: Option<PlatformApp>,
+) -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     let database = database
         .unwrap_or_else(|| AudifyDatabase::in_memory().expect("failed to open preview database"));
@@ -74,6 +85,71 @@ fn run_ui(database: Option<AudifyDatabase>) -> Result<(), slint::PlatformError> 
             sync_navigation(&window, &app);
         }
     });
+
+    #[cfg(target_os = "android")]
+    if let Some(android_app) = platform_app {
+        let weak = window.as_weak();
+        let app = Rc::clone(&runtime);
+        let scan_android_app = android_app.clone();
+        window.on_scan_library_clicked(move || {
+            let result =
+                android_media::scan_local_audio(&scan_android_app, app.borrow().database());
+            if let Some(window) = weak.upgrade() {
+                match result {
+                    Ok(count) => {
+                        window.set_scan_status(format!("Indexed {count} audio tracks").into())
+                    }
+                    Err(message) => window.set_scan_status(message.into()),
+                }
+                sync_navigation(&window, &app.borrow());
+            }
+        });
+
+        let weak = window.as_weak();
+        let app = Rc::clone(&runtime);
+        let playback_android_app = android_app.clone();
+        window.on_track_selected(move |track_id| {
+            let track_id = TrackId(track_id.to_string());
+            let source = app.borrow().database().load_track_source(&track_id);
+            let result = match source {
+                Ok(Some(source)) => {
+                    android_media::open_content_uri(&playback_android_app, &source.uri)
+                        .map_err(|error| error.to_string())
+                        .and_then(|file| {
+                            app.borrow_mut()
+                                .play_local_file(&track_id, file)
+                                .map(|_| ())
+                                .map_err(|error| format!("Playback failed: {error:?}"))
+                        })
+                }
+                Ok(None) => Err("No local source is stored for this track.".into()),
+                Err(error) => Err(format!("Could not read local source: {error:?}")),
+            };
+            if let Some(window) = weak.upgrade() {
+                if let Err(message) = result {
+                    window.set_scan_status(message.into());
+                }
+                sync_navigation(&window, &app.borrow());
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let weak = window.as_weak();
+        window.on_scan_library_clicked(move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_scan_status("Device scanning is available in the Android app.".into());
+            }
+        });
+        let weak = window.as_weak();
+        window.on_track_selected(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.set_scan_status("Local playback is available on Android.".into());
+            }
+        });
+        let _ = platform_app;
+    }
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
@@ -252,11 +328,11 @@ fn android_main(app: slint::android::AndroidApp) {
     if let Err(error) = database.import_android_shared_preferences(&internal_data_path) {
         eprintln!("Audify: legacy preferences import failed: {error:?}");
     }
-    slint::android::init(app).expect("failed to initialize Slint Android backend");
-    run_ui(Some(database)).expect("Audify Rust UI failed");
+    slint::android::init(app.clone()).expect("failed to initialize Slint Android backend");
+    run_ui(Some(database), Some(app)).expect("Audify Rust UI failed");
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn main() -> Result<(), slint::PlatformError> {
-    run_ui(None)
+    run_ui(None, None)
 }
