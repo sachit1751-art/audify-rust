@@ -7,14 +7,13 @@ pub enum AppTab {
     Home,
     Explore,
     Library,
-    Search,
-    ListenTogether,
     Settings,
 }
 
 /// Typed route equivalents for the existing Android app's overlay/page stack.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AppRoute {
+    Search,
     Settings,
     AccountScrobbling,
     Sources,
@@ -75,7 +74,11 @@ impl Default for AppNavigator {
             selected_tab: AppTab::Home,
             routes: Vec::new(),
             details: Vec::new(),
-            next_id: 1,
+            next_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |duration| {
+                    duration.as_millis().min(u64::MAX as u128) as u64
+                }),
         }
     }
 }

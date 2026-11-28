@@ -79,7 +79,7 @@ pub struct AudioEngine {
     _stream: OutputStream,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    decoded_frames: Arc<AtomicU64>,
+    played_samples: Arc<AtomicU64>,
     drained: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     sample_rate: u32,
@@ -96,6 +96,7 @@ impl AudioEngine {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let decoded_frames = Arc::new(AtomicU64::new(0));
+        let played_samples = Arc::new(AtomicU64::new(0));
 
         let worker_finished = Arc::new(AtomicBool::new(false));
         let drained = Arc::new(AtomicBool::new(false));
@@ -104,6 +105,7 @@ impl AudioEngine {
             Arc::clone(&paused),
             Arc::clone(&worker_finished),
             Arc::clone(&drained),
+            Arc::clone(&played_samples),
         )?;
 
         stream.start()?;
@@ -137,7 +139,7 @@ impl AudioEngine {
             _stream: stream,
             stop,
             paused,
-            decoded_frames,
+            played_samples,
             drained,
             worker: Some(worker),
             sample_rate: output_rate,
@@ -171,8 +173,9 @@ impl AudioEngine {
         }
     }
     pub fn elapsed(&self) -> Duration {
-        let frames = self.decoded_frames.load(Ordering::Relaxed);
-        Duration::from_secs_f64(frames as f64 / self.sample_rate as f64)
+        let samples = self.played_samples.load(Ordering::Relaxed);
+        let frames = samples / self.channels.max(1) as u64;
+        Duration::from_secs_f64(frames as f64 / self.sample_rate.max(1) as f64)
     }
     pub fn output_format(&self) -> (u32, u16) {
         (self.sample_rate, self.channels)
@@ -243,6 +246,7 @@ fn create_output(
     paused: Arc<AtomicBool>,
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
+    played_samples: Arc<AtomicU64>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     let host = cpal::default_host();
     let device = host
@@ -255,15 +259,33 @@ fn create_output(
     let channels = supported.channels();
     let config: cpal::StreamConfig = supported.clone().into();
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => {
-            build_cpal_output::<f32>(&device, config, consumer, paused, worker_finished, drained)?
-        }
-        SampleFormat::I16 => {
-            build_cpal_output::<i16>(&device, config, consumer, paused, worker_finished, drained)?
-        }
-        SampleFormat::U16 => {
-            build_cpal_output::<u16>(&device, config, consumer, paused, worker_finished, drained)?
-        }
+        SampleFormat::F32 => build_cpal_output::<f32>(
+            &device,
+            config,
+            consumer,
+            paused,
+            worker_finished,
+            drained,
+            played_samples,
+        )?,
+        SampleFormat::I16 => build_cpal_output::<i16>(
+            &device,
+            config,
+            consumer,
+            paused,
+            worker_finished,
+            drained,
+            played_samples,
+        )?,
+        SampleFormat::U16 => build_cpal_output::<u16>(
+            &device,
+            config,
+            consumer,
+            paused,
+            worker_finished,
+            drained,
+            played_samples,
+        )?,
         format => return Err(AudioError::UnsupportedOutputFormat(format.to_string())),
     };
     Ok((OutputStream(stream), sample_rate, channels))
@@ -277,6 +299,7 @@ fn build_cpal_output<T>(
     paused: Arc<AtomicBool>,
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
+    played_samples: Arc<AtomicU64>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
@@ -292,7 +315,10 @@ where
                 } else {
                     for sample in output {
                         match consumer.pop() {
-                            Ok(value) => *sample = T::from_sample(value),
+                            Ok(value) => {
+                                *sample = T::from_sample(value);
+                                played_samples.fetch_add(1, Ordering::Relaxed);
+                            }
                             Err(_) => {
                                 *sample = T::from_sample(0.0);
                                 if worker_finished.load(Ordering::Acquire) {
@@ -325,6 +351,7 @@ fn create_output(
     _paused: Arc<AtomicBool>,
     _worker_finished: Arc<AtomicBool>,
     _drained: Arc<AtomicBool>,
+    _played_samples: Arc<AtomicU64>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     Err(AudioError::NoOutputDevice)
 }
@@ -343,6 +370,7 @@ struct AndroidCallbackState {
     paused: Arc<AtomicBool>,
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
+    played_samples: Arc<AtomicU64>,
     channels: usize,
 }
 
@@ -426,7 +454,10 @@ unsafe extern "C" fn android_audio_callback(
     } else {
         for sample in output {
             match state.consumer.pop() {
-                Ok(value) => *sample = value,
+                Ok(value) => {
+                    *sample = value;
+                    state.played_samples.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(_) => {
                     *sample = 0.0;
                     if state.worker_finished.load(Ordering::Acquire) {
@@ -445,6 +476,7 @@ fn create_output(
     paused: Arc<AtomicBool>,
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
+    played_samples: Arc<AtomicU64>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     const AAUDIO_OK: i32 = 0;
     let mut builder = std::ptr::null_mut();
@@ -459,6 +491,7 @@ fn create_output(
         paused,
         worker_finished,
         drained,
+        played_samples,
         channels: 2,
     });
     let callback_ptr = Box::into_raw(callback_state);

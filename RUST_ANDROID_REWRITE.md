@@ -1,63 +1,83 @@
-# Audify Rust rewrite â€” architecture and execution plan
+# Audify Rust rewrite
 
 ## Objective
 
-Rebuild the Android Audify application in Rust while preserving the existing app's screens, visual design, interactions, playback behaviour, data, and integrations. The Kotlin application is the behavioural and visual reference. It remains intact until the Rust replacement reaches verified feature parity.
+Rebuild the Android Audify application in Rust while preserving its existing screens, visual design, interactions, playback behaviour, data and integrations. The original Android implementation is a reference only and remains intact until Rust parity is verified.
 
 ## Repository boundaries
 
-- The Rust workspace is at the root of this copied repository: `Cargo.toml` and `crates/`.
-- `D:\New folder\Audify` is the only rewrite target. Do not modify the original `D:\Audify` checkout.
-- `desktop/` is the existing GPUI desktop application and is a source of reusable Rust domain/audio logic only; do not repurpose its desktop UI.
-- `core/app`, `shared`, `sharedUi`, `platforms/tv`, and `platforms/wearos` are parity references. Do not delete them before parity and migration are verified.
+- Rewrite repository: `D:\New folder\Audify`.
+- Original repository `D:\Audify` is read-only and must never be modified.
+- The root `Cargo.toml` and `crates/` are the Rust workspace.
+- `core/app`, `shared`, `sharedUi`, `platforms/tv` and `platforms/wearos` are reference implementations, not shipped Rust code.
+- `desktop/` contains existing Rust domain/provider/audio code that may be reused after Android compatibility review. Its GPUI desktop UI is not the Android UI.
 
-## Architecture
+## Rust workspace
 
-- `crates/audify-core`: provider-neutral domain types, queue, library contracts, lyrics timeline, playback state, and the typed tab/route/detail navigation stack.
-- `crates/audify-audio`: Symphonia decoding, lock-free PCM handoff, CPAL host output, Android AAudio output.
-- `crates/audify-playback`: queue-to-engine orchestration and local source mapping.
-- `crates/audify-storage`: SQLite persistence for library metadata, playlists, settings, and download progress.
-- `crates/audify-app`: Rust-owned Slint Android UI shell and public access to the Rust navigation/playback session. The current UI is a prototype and is not yet a visual/feature port of the existing Compose UI.
+- `audify-core`: track identity, playback state, occurrence-aware queue, lyrics timeline, typed navigation.
+- `audify-audio`: Symphonia file decoding, lock-free PCM handoff, CPAL host output, Android AAudio output.
+- `audify-playback`: queue/audio orchestration, local-file source mapping, repeat and shuffle controls.
+- `audify-storage`: SQLite persistence and compatibility import from the existing Room v2 database.
+- `audify-app`: Slint Android NativeActivity entry point. The current screen remains a minimal prototype and is not yet an Audify UI port.
 
-Android audio uses AAudio directly through a narrow Rust FFI adapter (API 26+). This avoids a Kotlin playback implementation. Android lifecycle, audio focus, MediaSession/notification controls, file-picker access, and foreground-service integration still need Rust-native/platform adapter implementations.
+## Compatibility rules
 
-## Non-negotiable parity requirements
+1. Existing Android Room database: `audify-library.db`, schema version 2. Do not change `PRAGMA user_version` or overwrite Room-owned tables.
+2. Rust-owned tables use the `rust_` prefix. On opening the same database, import Room `songs`, `favorites`, `history`, `playlists` and `playlist_songs` once, transactionally. Existing Room tables remain intact.
+3. Existing `SharedPreferences` settings and search-history JSON are not yet imported. This remains a data-migration task.
+4. Preserve package ID `com.music.audify` and signing identity for upgrades only after the existing release key is verified. Use a separate development package until then.
+5. Keep all Kotlin/Compose source intact as a reference. It must not be packaged into the final Rust app.
+6. No feature may be marked migrated until its Rust implementation and Android behaviour are tested.
 
-1. Preserve the existing visual layout, navigation, themes, typography, player surfaces, animations, settings, accessibility, and responsive behaviour. No simplified substitute UI is accepted as the final app.
-2. Preserve user data: Room entities/migrations, playlists, queue, library metadata, settings, downloads, provider sessions, and offline data.
-3. Preserve production package ID `com.music.audify` and signing identity for in-place upgrades. Use a distinct development package until the release signing identity is validated.
-4. Preserve background playback, MediaSession/MediaLibraryService, notifications, Bluetooth/media buttons, audio focus, audio routing, lifecycle and interruption recovery.
-5. Preserve all current providers, authentication flows, stream resolution, lyrics, downloads, EQ/DSP, gapless playback, crossfade, bit-perfect/USB, casting, widgets, Auto, Listen Together, TV and Wear OS.
-6. Validate arm64-v8a first, then armeabi-v7a and x86_64. Check native libraries for 16 KB page-size compatibility.
-7. Kotlin reference code stays until each replacement feature passes parity tests and device acceptance checks.
+## Original app parity inventory
+
+### Navigation
+
+- Primary bottom tabs: Home, Explore, Library, Settings.
+- Listen Together is an optional bottom-bar item that opens a route.
+- Search is a header action/page, not a primary bottom tab.
+- Detail/release pages interleave with pushed routes in one back stack.
+- Existing Rust navigation models the typed tabs, routes, release depth, back order and reset behaviour. `Search` is represented as a route.
+
+### Screens and components
+
+- Home: personalized shelves, top picks, recent items, mood and podcast entry points, loading skeletons, pull-to-refresh, search and account actions.
+- Explore: mood/genre catalogue grid, pull-to-refresh and error/loading states.
+- Library: pinned playlists, replay, links, on-device content, artists/albums/playlists, smart playlists and configurable shelf order.
+- Search: query, provider results, entity recents, query history and add-on search history.
+- Player: mini-player, expanded player, artwork/backdrop, synchronized lyrics, queue, controls, audio output, equalizer, mix/loop controls and supporting sheets/dialogs.
+- Settings and nested routes: account/scrobbling, sources, Wear OS, Listen Together, equalizer/presets, replay, history, Discord, Spotify, downloads, smart playlists, podcasts, moods and settings sections/choices.
+- Additional app integrations include widgets, Quick Settings, Android Auto, Cast, Wear OS and Listen Together.
+
+This inventory is a starting parity map, not proof that every component or interaction has been ported. A source-by-source checklist and screenshot/device comparison are still required.
 
 ## Current progress - 2026-11-28
 
-- Rust workspace moved to repository root. The copied repository is the Rust rewrite; there is no permanent nested `android-rust/` project.
-- `audify-core`: playback state, occurrence-aware queue, provider-neutral library/search, lyrics timing/offset/speed. 13 tests pass.
-- `audify-storage`: SQLite schema v1 for tracks, ordered playlist entries, settings and download-progress metadata. Playlist creation, insertion, removal and deletion are implemented. 3 tests pass.
-- `audify-audio`: local-file Symphonia decoding for MP3, AAC, FLAC, Ogg/Vorbis, WAV/PCM; lock-free SPSC PCM buffer; pause/resume/stop state; sample-rate conversion; CPAL host backend behind `cpal-output`; Android AAudio low-latency float output via Rust FFI. 3 tests pass, including decoding a generated PCM WAV packet and checking resampling duration.
-- `audify-playback`: maps queue occurrences to local-file paths and coordinates play, next, pause, resume, stop and removal. 3 tests pass.
-- `audify-core/navigation`: ports the existing `AppNavigator` semantics: typed tabs/routes, detail-stack interleaving, route identity, push/reset/clear, back ordering, and route rebasing when detail pages disappear. 5 tests pass.
-- All portable crates: 27/27 unit tests pass offline.
-- `audify-audio` successfully cross-compiles for Android arm64-v8a, armeabi-v7a and x86_64 with NDK 28.2.13676358 and API 26 linker targets. This is a library compile, not an APK or device playback verification.
-- `audify-app` currently has only a Slint prototype screen. The existing Compose UI has not yet been ported screen-for-screen.
-- Storage is not yet wired to app startup/UI. The audio engine is not yet wired to the real player screen, Android file picker, Android audio focus, MediaSession, or background service.
-- Slint Android dependency resolution is still blocked by unavailable crates.io packages (previous offline failure: `android-properties`; online transfers stalled). Consequently the Slint app has not compiled and no APK exists.
-- No physical ADB device was connected during this checkpoint. Android output has not been heard or tested on a phone.
+- Root Rust workspace and five crates exist. The copied repository is the rewrite target.
+- `audify-core`: track/library identity, occurrence-aware queue, navigation and synchronized lyrics timeline.
+- `audify-audio`: Symphonia decoding for MP3, AAC, FLAC, Ogg/Vorbis, WAV/PCM; SPSC PCM ring buffer; CPAL output feature; Android AAudio output. Playback elapsed time now counts samples consumed by the output callback rather than samples merely decoded into the buffer.
+- `audify-playback`: local queue occurrence-to-file mapping, play/pause/resume/stop, previous/next, repeat Off/One/All and shuffle with original-order restoration.
+- `audify-storage`: SQLite tracks, playlists, settings, downloads, favorites, play history, entity/query search history and playback state. Rust tables are namespaced; Room v2 tables and `user_version` are preserved. One-time Room import has a dedicated test.
+- Latest portable test run before the current playback changes: 31 tests passed. Rerun after current edits before committing.
+- Audio library cross-compiled for Android arm64-v8a, armeabi-v7a and x86_64 in the previous checkpoint. Re-run after current audio changes.
+- `audify-app` is still a minimal Slint screen and is not integrated with real library, playback or navigation state. No complete UI parity is claimed.
+- Slint's Android backend pulls `i-slint-renderer-skia` and its bindgen/Skia dependency chain. Offline Cargo resolution currently fails because `cexpr` is missing from the local registry cache. Online crates.io and rsproxy transfers stalled/failed in this environment. Slint default features have been narrowed explicitly, but this does not remove the backend's required Skia dependency.
+- The Android app has not compiled; no APK exists. No ADB device was connected at the last check, so no phone playback or lifecycle validation has occurred.
 
-## Next implementation sequence
+## Remaining implementation sequence
 
-1. Bind the ported Rust `AppNavigator` to the Slint shell, then port the actual app shell, floating navigation, mini player and player overlay from `MainActivity.kt` and existing Compose components. Preserve visual measurements and interaction states.
-2. Wire Rust library/storage into startup, scan local media through Android Storage Access Framework, and restore existing data compatibly.
-3. Connect the Rust player UI to `PlaybackSession`; add seeking, metadata, artwork, queue controls, repeat/shuffle, and full decoder/codec parity.
-4. Implement Android audio focus, lifecycle, foreground playback service, MediaSession/MediaLibrary, notification actions, Bluetooth/media buttons, and interruption recovery in Rust/native adapters.
-5. Port provider resolution/authentication, lyrics, downloads, DSP/EQ, gapless/crossfade, bit-perfect output, Cast, widgets, Auto, Listen Together, and other integrations.
-6. Build/install on device, compare every screen and feature with the Kotlin reference, validate data migration and upgrade signing, then produce release APKs.
+1. Port the actual Compose app shell and all screens/components into Rust, starting with the original Home/Explore/Library/Search and bottom-bar/player layouts. Match design tokens, spacing, typography, themes, transitions and responsive behaviour from source and screenshots.
+2. Wire SQLite into application startup; migrate SharedPreferences and search-history JSON; add SAF/media indexing, artwork/cache and offline file handling.
+3. Complete the audio engine: accurate seek, speed, volume/EQ/DSP, robust codec handling, gapless/crossfade and device routing. Integrate playback events with queue advancement and persisted state.
+4. Implement Rust-native Android lifecycle/service adapters: foreground playback, MediaSession/MediaLibrary, notification and lock-screen actions, audio focus, interruptions, headset/Bluetooth, permissions and SAF. Avoid a parallel Kotlin implementation.
+5. Migrate every provider, authentication/session compatibility, stream resolution, metadata, lyrics, downloads, cache, Cast, widgets, Auto, Wear and Listen Together.
+6. Recover reproducible Cargo dependency resolution, build all supported ABIs, package a NativeActivity APK, install on a connected device and compare screen/feature behaviour.
+7. Validate migration from a real Room v2 database copy, upgrade signing, 16 KB page-size compatibility, crash-free background playback and all required integration tests before release.
 
-## Working rules
+## Verification and checkpoint rules
 
-- Work only in `D:\New folder\Audify`.
-- Keep the existing Kotlin application intact as the reference until parity is proven.
-- Run formatting, portable tests, relevant Android target checks, and whitespace checks before each checkpoint.
-- Commit and push only green, independently useful milestones. Record build limitations honestly; never label a library cross-compile as an APK/device test.
+- Run `cargo fmt --all -- --check`, portable workspace tests, relevant Android target checks and `git diff --check` before each checkpoint.
+- If app dependency resolution blocks workspace Cargo commands, isolate portable crates for tests without changing the committed workspace membership.
+- Do not claim an individual crate cross-compile is an APK build or device test.
+- Commit and push only coherent, tested milestones to `origin/main`.
+- Keep upstream license files and third-party notices.

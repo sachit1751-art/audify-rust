@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 audify-core.workspace = true
 audify-playback.workspace = true
 audify-storage.workspace = true
-slint = { version = "1.19.1", features = ["backend-android-activity-06"] }
+slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "renderer-software", "accessibility", "compat-1-2", "std"] }
 
 [build-dependencies]
-slint-build = "1.19.1"
+slint-build = "=1.19.1"

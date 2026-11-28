@@ -7,11 +7,22 @@ use std::{
 use audify_audio::{AudioEngine, AudioError, EngineState};
 use audify_core::{PlaybackQueue, Track};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
 /// Connects the provider-neutral queue to the native Rust audio engine for local files.
 pub struct PlaybackSession {
     queue: PlaybackQueue,
     local_sources: HashMap<u64, PathBuf>,
     engine: Option<AudioEngine>,
+    repeat_mode: RepeatMode,
+    shuffle_enabled: bool,
+    unshuffled_order: Option<Vec<u64>>,
 }
 
 impl Default for PlaybackSession {
@@ -20,6 +31,9 @@ impl Default for PlaybackSession {
             queue: PlaybackQueue::default(),
             local_sources: HashMap::new(),
             engine: None,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            unshuffled_order: None,
         }
     }
 }
@@ -29,10 +43,45 @@ impl PlaybackSession {
         &self.queue
     }
 
+    pub fn repeat_mode(&self) -> RepeatMode {
+        self.repeat_mode
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        self.repeat_mode = mode;
+    }
+
+    pub fn shuffle_enabled(&self) -> bool {
+        self.shuffle_enabled
+    }
+
+    /// Shuffle only the unplayed queue tail; disabling shuffle restores the saved order.
+    pub fn set_shuffle(&mut self, enabled: bool, seed: u64) {
+        if enabled == self.shuffle_enabled {
+            return;
+        }
+        if enabled {
+            self.unshuffled_order = Some(
+                self.queue
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.occurrence_id)
+                    .collect(),
+            );
+            self.queue.shuffle_remaining(seed);
+        } else if let Some(order) = self.unshuffled_order.take() {
+            let _ = self.queue.reorder(&order);
+        }
+        self.shuffle_enabled = enabled;
+    }
+
     pub fn enqueue_local(&mut self, track: Track, path: impl AsRef<Path>) -> u64 {
         let occurrence = self.queue.append(track);
         self.local_sources
             .insert(occurrence, path.as_ref().to_path_buf());
+        if let Some(order) = &mut self.unshuffled_order {
+            order.push(occurrence);
+        }
         occurrence
     }
 
@@ -40,6 +89,13 @@ impl PlaybackSession {
         let occurrence = self.queue.insert_next(track);
         self.local_sources
             .insert(occurrence, path.as_ref().to_path_buf());
+        if let Some(order) = &mut self.unshuffled_order {
+            let current = self.queue.current().map(|entry| entry.occurrence_id);
+            let index = current
+                .and_then(|id| order.iter().position(|entry| *entry == id))
+                .map_or(0, |index| index + 1);
+            order.insert(index.min(order.len()), occurrence);
+        }
         occurrence
     }
 
@@ -69,12 +125,68 @@ impl PlaybackSession {
     }
 
     pub fn play_next(&mut self) -> Result<Option<u64>, AudioError> {
-        let Some(next) = self.queue.next_entry().map(|entry| entry.occurrence_id) else {
+        let next = self
+            .queue
+            .next_entry()
+            .map(|entry| entry.occurrence_id)
+            .or_else(|| {
+                (self.repeat_mode == RepeatMode::All)
+                    .then(|| {
+                        self.queue
+                            .entries()
+                            .first()
+                            .map(|entry| entry.occurrence_id)
+                    })
+                    .flatten()
+            });
+        let Some(next) = next else {
             self.stop();
             return Ok(None);
         };
         self.play_occurrence(next)?;
         Ok(Some(next))
+    }
+
+    /// Restarts the current item after three seconds; otherwise moves to the previous queue item.
+    pub fn play_previous(&mut self) -> Result<Option<u64>, AudioError> {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.elapsed() > Duration::from_secs(3))
+        {
+            let current = self.queue.current().map(|entry| entry.occurrence_id);
+            if let Some(current) = current {
+                self.play_occurrence(current)?;
+                return Ok(Some(current));
+            }
+        }
+        let Some(previous) = self.queue.previous_entry().map(|entry| entry.occurrence_id) else {
+            if let Some(current) = self.queue.current().map(|entry| entry.occurrence_id) {
+                self.play_occurrence(current)?;
+                return Ok(Some(current));
+            }
+            return Ok(None);
+        };
+        self.play_occurrence(previous)?;
+        Ok(Some(previous))
+    }
+
+    /// Called by the app's playback event loop when the output queue drains.
+    pub fn handle_track_ended(&mut self) -> Result<Option<u64>, AudioError> {
+        if self.state() != EngineState::Ended {
+            return Ok(None);
+        }
+        if self.repeat_mode == RepeatMode::One {
+            let current = self.queue.current().map(|entry| entry.occurrence_id);
+            if let Some(current) = current {
+                self.play_occurrence(current)?;
+                return Ok(Some(current));
+            }
+        }
+        if let Some(next) = self.play_next()? {
+            return Ok(Some(next));
+        }
+        Ok(None)
     }
 
     pub fn pause(&self) {
@@ -115,6 +227,9 @@ impl PlaybackSession {
         let removed = self.queue.remove(occurrence_id).is_some();
         if removed {
             self.local_sources.remove(&occurrence_id);
+            if let Some(order) = &mut self.unshuffled_order {
+                order.retain(|id| *id != occurrence_id);
+            }
             if was_current {
                 self.stop();
             }
@@ -176,5 +291,48 @@ mod tests {
         assert!(session.remove(occurrence));
         assert!(session.queue().entries().is_empty());
         assert!(!session.remove(occurrence));
+    }
+
+    #[test]
+    fn repeat_and_shuffle_controls_restore_queue_order() {
+        let mut session = PlaybackSession::default();
+        let first = session.enqueue_local(track("local:a", "A"), "a.wav");
+        let second = session.enqueue_local(track("local:b", "B"), "b.wav");
+        session.set_repeat_mode(RepeatMode::All);
+        assert_eq!(session.repeat_mode(), RepeatMode::All);
+        session.set_shuffle(true, 77);
+        assert!(session.shuffle_enabled());
+        session.set_shuffle(false, 0);
+        assert!(!session.shuffle_enabled());
+        assert_eq!(
+            session
+                .queue()
+                .entries()
+                .iter()
+                .map(|entry| entry.occurrence_id)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn shuffle_order_tracks_items_added_while_shuffle_is_enabled() {
+        let mut session = PlaybackSession::default();
+        let first = session.enqueue_local(track("local:a", "A"), "a.wav");
+        let second = session.enqueue_local(track("local:b", "B"), "b.wav");
+        assert!(session.queue.select(first));
+        session.set_shuffle(true, 77);
+        let third = session.enqueue_local(track("local:c", "C"), "c.wav");
+        let inserted = session.insert_next_local(track("local:d", "D"), "d.wav");
+        session.set_shuffle(false, 0);
+        assert_eq!(
+            session
+                .queue()
+                .entries()
+                .iter()
+                .map(|entry| entry.occurrence_id)
+                .collect::<Vec<_>>(),
+            vec![first, inserted, second, third]
+        );
     }
 }
