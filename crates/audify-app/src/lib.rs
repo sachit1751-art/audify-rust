@@ -1,3 +1,4 @@
+pub use audify_playback::PlaybackSession;
 use slint::ComponentHandle;
 
 slint::include_modules!();

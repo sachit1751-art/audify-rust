@@ -14,6 +14,13 @@ impl PlaybackQueue {
         &self.entries
     }
 
+    pub fn next_entry(&self) -> Option<&QueueEntry> {
+        match self.current_index {
+            Some(index) => self.entries.get(index + 1),
+            None => self.entries.first(),
+        }
+    }
+
     pub fn current(&self) -> Option<&QueueEntry> {
         self.current_index.and_then(|index| self.entries.get(index))
     }
