@@ -82,3 +82,5 @@ References:
 
 - 2026-11-28: Confirmed isolated copy path `D:\New folder\Audify`; inspected current Android app, desktop Rust workspace, product/design docs, and local build tools. Created the isolated Rust workspace, Slint UI shell, and portable playback-state model. `cargo fmt --all -- --check` passes; the three core playback tests pass when compiled directly with rustc. Cargo dependency resolution is currently blocked because crates.io transfers return zero bytes, so Slint compilation and APK generation remain unverified. No APK is available yet.
 
+
+- Initial foundation checkpoint pushed to udify-rust/main at commit 6fc64532 (2026-11-28). The temporary Rust test symbol file was generated during validation and is being removed from the working tree; build outputs are now ignored.
