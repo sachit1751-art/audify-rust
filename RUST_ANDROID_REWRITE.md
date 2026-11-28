@@ -80,7 +80,9 @@ References:
 
 ## Progress log
 
-- 2026-11-28: Confirmed isolated copy path `D:\New folder\Audify`; inspected the Android app, desktop Rust workspace, product/design docs, and local build tools. Created the isolated Rust workspace, Slint UI shell, and portable playback-state model. `cargo fmt --all -- --check` passes; all three core playback tests pass when compiled directly with rustc.
+- 2026-11-28: Confirmed isolated copy path `D:\New folder\Audify`; inspected the Android app, desktop Rust workspace, product/design docs, and local build tools. Created the isolated Rust workspace, Slint UI shell, and portable playback-state model. `cargo fmt --all -- --check` passes; all 13 core tests pass when compiled directly with rustc (playback state, queue, library/search, lyric timing/offset/speed).
 - Installed Android NDK `30.0.16248370`. Rust Android targets and Java 21 are already installed. No ADB device is currently connected.
 - Initial foundation pushed to `https://github.com/sachit1751-art/audify-rust` on `main` (latest checkpoint `0b2c1687`).
 - Slint compilation and APK generation are not yet verified: Cargo cannot download `i-slint-core` from crates.io because transfers return zero bytes / time out. Retry dependency resolution when registry access is available. No APK has been produced.
+
+- 2026-11-28: Added provider-neutral library and stream contracts, in-memory catalogue/search, and synchronized lyrics timeline with bounded speed and signed offset. 13/13 portable core tests pass; still not wired to Android UI, persistence, providers, or audio output.
