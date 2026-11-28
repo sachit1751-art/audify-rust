@@ -4,7 +4,8 @@ use std::{
 };
 
 use audify_core::{
-    AppDestination, AppNavigator, AppRoute, AppTab, BackAction, QueueEntry, Track, TrackId,
+    AppDestination, AppNavigator, AppRoute, AppTab, BackAction, LyricLine, LyricsTimeline,
+    QueueEntry, Track, TrackId,
 };
 use audify_playback::{PlaybackSession, RepeatMode};
 use audify_storage::{
@@ -48,6 +49,10 @@ pub struct AppViewState {
     pub repeat_mode: RepeatMode,
     pub shuffle_enabled: bool,
     pub playback_speed: f32,
+    pub lyrics: Vec<LyricLine>,
+    pub active_lyric_index: Option<usize>,
+    pub lyrics_offset_ms: i64,
+    pub lyrics_speed_percent: i16,
 }
 
 /// Owns the persistent database, navigation state and playback session on the UI thread.
@@ -59,6 +64,7 @@ pub struct AppRuntime {
     playback_speed: f32,
     restored_track_id: Option<TrackId>,
     restored_position_ms: u64,
+    lyrics: LyricsTimeline,
 }
 
 impl AppRuntime {
@@ -76,6 +82,17 @@ impl AppRuntime {
             .as_ref()
             .and_then(|saved| saved.track_id.clone());
         let restored_position_ms = saved_state.as_ref().map_or(0, |saved| saved.position_ms);
+        let mut lyrics = LyricsTimeline::default();
+        if let Some(offset) = database.get_setting("lyrics_offset_ms")? {
+            if let Ok(offset) = offset.parse::<i64>() {
+                lyrics.set_offset_ms(offset);
+            }
+        }
+        if let Some(speed) = database.get_setting("lyrics_speed_percent")? {
+            if let Ok(speed) = speed.parse::<i16>() {
+                let _ = lyrics.set_speed_percent(speed);
+            }
+        }
         Ok(Self {
             database,
             navigator: AppNavigator::default(),
@@ -87,6 +104,7 @@ impl AppRuntime {
             },
             restored_track_id,
             restored_position_ms,
+            lyrics,
         })
     }
 
@@ -150,6 +168,30 @@ impl AppRuntime {
     pub fn set_setting(&self, key: &str, value: &str) -> RuntimeResult<()> {
         self.database.set_setting(key, value)?;
         Ok(())
+    }
+
+    pub fn set_lyrics(&mut self, lines: Vec<LyricLine>) {
+        let offset = self.lyrics.offset_ms();
+        let speed = self.lyrics.speed_percent();
+        self.lyrics = LyricsTimeline::new(lines);
+        self.lyrics.set_offset_ms(offset);
+        let _ = self.lyrics.set_speed_percent(speed);
+    }
+
+    pub fn set_lyrics_offset(&mut self, offset_ms: i64) -> RuntimeResult<()> {
+        self.lyrics.set_offset_ms(offset_ms);
+        self.database
+            .set_setting("lyrics_offset_ms", &offset_ms.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_lyrics_speed(&mut self, speed_percent: i16) -> RuntimeResult<bool> {
+        if !self.lyrics.set_speed_percent(speed_percent) {
+            return Ok(false);
+        }
+        self.database
+            .set_setting("lyrics_speed_percent", &speed_percent.to_string())?;
+        Ok(true)
     }
 
     pub fn show_listen_together_tab(&self) -> RuntimeResult<bool> {
@@ -274,6 +316,10 @@ impl AppRuntime {
             repeat_mode: self.playback.repeat_mode(),
             shuffle_enabled: self.playback.shuffle_enabled(),
             playback_speed: self.playback_speed,
+            lyrics: self.lyrics.lines().to_vec(),
+            active_lyric_index: self.lyrics.active_line_index(position_ms),
+            lyrics_offset_ms: self.lyrics.offset_ms(),
+            lyrics_speed_percent: self.lyrics.speed_percent(),
         })
     }
 
@@ -460,6 +506,58 @@ mod tests {
         assert_eq!(app.search_library("test album").unwrap().len(), 1);
         assert!(app.search_library("missing").unwrap().is_empty());
         assert!(app.search_library("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn lyrics_offset_speed_and_active_line_are_integrated_with_runtime_state() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        database.save_track(&track("local:one")).unwrap();
+        database
+            .save_playback_state(&PersistedPlaybackState {
+                track_id: Some(TrackId("local:one".into())),
+                position_ms: 1_500,
+                repeat_mode: "off".into(),
+                shuffle_enabled: false,
+                playback_speed: 1.0,
+                updated_at_ms: 500,
+            })
+            .unwrap();
+        let mut app = AppRuntime::new(database).unwrap();
+        app.set_lyrics(vec![
+            LyricLine {
+                start_ms: 2_000,
+                text: "second line".into(),
+                words: vec![],
+            },
+            LyricLine {
+                start_ms: 1_000,
+                text: "first line".into(),
+                words: vec![],
+            },
+        ]);
+        app.set_lyrics_offset(250).unwrap();
+        assert!(app.set_lyrics_speed(110).unwrap());
+        assert!(!app.set_lyrics_speed(151).unwrap());
+        let view = app.view_state().unwrap();
+        assert_eq!(view.lyrics.len(), 2);
+        assert_eq!(view.lyrics[0].text, "first line");
+        assert_eq!(view.lyrics_offset_ms, 250);
+        assert_eq!(view.lyrics_speed_percent, 110);
+        assert_eq!(view.active_lyric_index, Some(0));
+        assert_eq!(
+            app.database()
+                .get_setting("lyrics_offset_ms")
+                .unwrap()
+                .as_deref(),
+            Some("250")
+        );
+        assert_eq!(
+            app.database()
+                .get_setting("lyrics_speed_percent")
+                .unwrap()
+                .as_deref(),
+            Some("110")
+        );
     }
 
     #[test]
