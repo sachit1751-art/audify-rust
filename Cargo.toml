@@ -1,6 +1,6 @@
 ﻿[workspace]
 resolver = "3"
-members = ["crates/audify-app", "crates/audify-core"]
+members = ["crates/audify-app", "crates/audify-core", "crates/audify-storage"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 audify-core = { path = "crates/audify-core" }
+audify-storage = { path = "crates/audify-storage" }
 
 [profile.release]
 lto = "thin"
