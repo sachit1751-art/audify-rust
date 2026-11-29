@@ -3,7 +3,7 @@ use audify_core::{
     TrackId,
 };
 use audify_playback::RepeatMode;
-use audify_providers::LrcLibProvider;
+use audify_providers::{LrcLibProvider, LrcRedProvider};
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -700,9 +700,13 @@ fn run_ui(
         let worker_track = track.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = provider
-                .lyrics_blocking(&worker_track)
-                .map_err(|error| format!("LRCLIB request failed: {error:?}"));
+            let result = match provider.lyrics_blocking(&worker_track) {
+                Ok(lines) if !lines.is_empty() => Ok((lines, "LRCLIB")),
+                first => match LrcRedProvider::new().lyrics_blocking(&worker_track, None) {
+                    Ok(lines) => Ok((lines, "lrc.red")),
+                    Err(second) => Err(format!("LRCLIB: {first:?}; lrc.red: {second:?}")),
+                },
+            };
             let _ = sender.send(result);
         });
         if let Some(window) = weak.upgrade() {
@@ -1318,19 +1322,19 @@ fn poll_provider_download(
 
 fn poll_lyrics_fetch(
     window: slint::Weak<MainWindow>,
-    receiver: Receiver<Result<Vec<LyricLine>, String>>,
+    receiver: Receiver<Result<(Vec<LyricLine>, &'static str), String>>,
     app: Rc<RefCell<AppRuntime>>,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
-            Ok(Ok(lines)) => {
+            Ok(Ok((lines, source))) => {
                 let count = lines.len();
                 app.borrow_mut().set_lyrics(lines);
                 if let Some(window) = window.upgrade() {
                     window.set_lyrics_status(if count == 0 {
                         "LRCLIB has no synchronized lyrics for this recording.".into()
                     } else {
-                        format!("Loaded {count} synchronized lines from LRCLIB.").into()
+                        format!("Loaded {count} synchronized lines from {source}.").into()
                     });
                     sync_navigation(&window, &app.borrow());
                 }
