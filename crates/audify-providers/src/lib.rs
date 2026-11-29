@@ -7,7 +7,10 @@ mod youtube_cipher;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use audify_core::{MusicProvider, ProviderError, StreamVariant, Track};
@@ -139,6 +142,25 @@ impl ProviderManager {
         track: &Track,
         cache_directory: impl AsRef<Path>,
     ) -> Result<PathBuf, ProviderError> {
+        self.download_track_with_progress(
+            track,
+            cache_directory,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        )
+        .await
+    }
+
+    pub async fn download_track_with_progress<F>(
+        &self,
+        track: &Track,
+        cache_directory: impl AsRef<Path>,
+        cancelled: Arc<AtomicBool>,
+        mut progress: F,
+    ) -> Result<PathBuf, ProviderError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
         let variants = self.resolve_stream(track).await?;
         let variant = variants
             .into_iter()
@@ -212,8 +234,14 @@ impl ProviderManager {
                 metadata.validator_value.as_deref()?,
             ))
         });
-        let mut response =
-            request_download_response(&client, url.as_str(), offset, previous_validator).await?;
+        let mut response = request_download_response(
+            &client,
+            url.as_str(),
+            offset,
+            previous_validator,
+            &cancelled,
+        )
+        .await?;
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             return Err(ProviderError::RateLimited {
                 retry_after_ms: None,
@@ -240,14 +268,16 @@ impl ProviderManager {
                 expected_total = Some(total);
             } else {
                 offset = 0;
-                response = request_download_response(&client, url.as_str(), 0, None).await?;
+                response =
+                    request_download_response(&client, url.as_str(), 0, None, &cancelled).await?;
             }
         } else if offset > 0 && response.status() == StatusCode::OK {
             // If-Range failed or the origin ignored Range: this is a fresh full body.
             offset = 0;
         } else if offset > 0 {
             offset = 0;
-            response = request_download_response(&client, url.as_str(), 0, None).await?;
+            response =
+                request_download_response(&client, url.as_str(), 0, None, &cancelled).await?;
         }
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             return Err(ProviderError::RateLimited {
@@ -287,6 +317,9 @@ impl ProviderManager {
             validator_header: validator.as_ref().map(|(name, _)| name.clone()),
             validator_value: validator.map(|(_, value)| value),
         };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ProviderError::Cancelled);
+        }
         tokio::fs::write(
             &metadata_path,
             serde_json::to_vec(&partial_metadata)
@@ -305,7 +338,21 @@ impl ProviderManager {
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         let mut body = response.into_body().into_data_stream();
         let mut total = offset;
-        while let Some(chunk) = body.next().await {
+        let mut last_progress = offset;
+        progress(total, expected_total);
+        loop {
+            let next_chunk = tokio::select! {
+                chunk = body.next() => chunk,
+                _ = wait_for_download_cancel(&cancelled) => {
+                    tokio::io::AsyncWriteExt::flush(&mut file)
+                        .await
+                        .map_err(|error| ProviderError::Network(error.to_string()))?;
+                    return Err(ProviderError::Cancelled);
+                }
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(error) => return Err(ProviderError::Network(error.to_string())),
@@ -325,11 +372,16 @@ impl ProviderManager {
             tokio::io::AsyncWriteExt::flush(&mut file)
                 .await
                 .map_err(|error| ProviderError::Network(error.to_string()))?;
+            if total.saturating_sub(last_progress) >= 256 * 1024 {
+                progress(total, expected_total);
+                last_progress = total;
+            }
         }
         tokio::io::AsyncWriteExt::flush(&mut file)
             .await
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         drop(file);
+        progress(total, expected_total);
         if total == 0 {
             let _ = tokio::fs::remove_file(&temporary).await;
             let _ = tokio::fs::remove_file(&metadata_path).await;
@@ -365,6 +417,28 @@ impl ProviderManager {
             .build()
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         runtime.block_on(self.download_track(track, cache_directory))
+    }
+
+    pub fn download_track_blocking_with_progress<F>(
+        &self,
+        track: &Track,
+        cache_directory: impl AsRef<Path>,
+        cancelled: Arc<AtomicBool>,
+        progress: F,
+    ) -> Result<PathBuf, ProviderError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        runtime.block_on(self.download_track_with_progress(
+            track,
+            cache_directory,
+            cancelled,
+            progress,
+        ))
     }
 
     pub async fn search_all(
@@ -418,6 +492,7 @@ async fn request_download_response(
     url: &str,
     offset: u64,
     validator: Option<(&str, &str)>,
+    cancelled: &AtomicBool,
 ) -> Result<hyper::Response<hyper::body::Incoming>, ProviderError> {
     let mut request = Request::get(url)
         .header(ACCEPT, "audio/*,application/octet-stream;q=0.9,*/*;q=0.8")
@@ -433,10 +508,16 @@ async fn request_download_response(
     let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
-    client
-        .request(request)
-        .await
-        .map_err(|error| ProviderError::Network(error.to_string()))
+    tokio::select! {
+        response = client.request(request) => response.map_err(|error| ProviderError::Network(error.to_string())),
+        _ = wait_for_download_cancel(cancelled) => Err(ProviderError::Cancelled),
+    }
+}
+
+async fn wait_for_download_cancel(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Acquire) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 fn download_validator<B>(response: &hyper::Response<B>) -> Option<(String, String)> {

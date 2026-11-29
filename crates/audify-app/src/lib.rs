@@ -9,8 +9,17 @@ use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+};
 use std::time::Duration;
+
+enum ProviderDownloadMessage {
+    Progress { downloaded: u64, total: Option<u64> },
+    Finished(Result<(Track, std::path::PathBuf), String>),
+}
 
 #[cfg(target_os = "android")]
 mod android_media;
@@ -40,6 +49,7 @@ fn run_ui(
         .reconcile_downloads_in(&provider_cache_directory)
         .expect("failed to reconcile provider download cache");
     let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
+    let active_download_cancel = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
     #[cfg(target_os = "android")]
     let media_session =
         platform_app.as_ref().and_then(
@@ -420,6 +430,7 @@ fn run_ui(
     let app = Rc::clone(&runtime);
     let provider_tracks_for_play = Rc::clone(&provider_tracks);
     let provider_cache_for_play = provider_cache_directory.clone();
+    let active_download_for_play = Rc::clone(&active_download_cancel);
     window.on_provider_track_selected(move |track_id| {
         let Some(track) = provider_tracks_for_play
             .borrow()
@@ -442,18 +453,41 @@ fn run_ui(
             }
             return;
         }
+        if active_download_for_play.borrow().is_some() {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "A provider download is already active. Cancel it before starting another."
+                        .into(),
+                );
+            }
+            return;
+        }
         let manager = app.borrow().providers().clone();
         let (sender, receiver) = mpsc::channel();
         let cache_directory = provider_cache_for_play.clone();
         let worker_track = track.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *active_download_for_play.borrow_mut() = Some(Arc::clone(&cancel));
+        let worker_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
+            let progress_sender = sender.clone();
             let result = manager
-                .download_track_blocking(&worker_track, cache_directory)
+                .download_track_blocking_with_progress(
+                    &worker_track,
+                    cache_directory,
+                    worker_cancel,
+                    move |downloaded, total| {
+                        let _ = progress_sender
+                            .send(ProviderDownloadMessage::Progress { downloaded, total });
+                    },
+                )
                 .map(|path| (worker_track, path))
                 .map_err(|error| format!("Could not resolve/download provider stream: {error:?}"));
-            let _ = sender.send(result);
+            let _ = sender.send(ProviderDownloadMessage::Finished(result));
         });
         if let Some(window) = weak.upgrade() {
+            window.set_download_active(true);
+            window.set_download_progress_text("Preparing resumable download…".into());
             window.set_provider_search_status(
                 format!("Resolving and caching {}…", track.title).into(),
             );
@@ -463,13 +497,21 @@ fn run_ui(
             receiver,
             Rc::clone(&app),
             provider_cache_for_play.clone(),
+            Rc::clone(&active_download_for_play),
         );
     });
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
     let provider_cache_for_resume = provider_cache_directory.clone();
+    let active_download_for_resume = Rc::clone(&active_download_cancel);
     window.on_resume_downloaded_track(move |track_id| {
+        if active_download_for_resume.borrow().is_some() {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status("A provider download is already active.".into());
+            }
+            return;
+        }
         let id = TrackId(track_id.to_string());
         let track = match app.borrow().database().load_track(&id) {
             Ok(Some(track)) => track,
@@ -494,14 +536,28 @@ fn run_ui(
         let cache_directory = provider_cache_for_resume.clone();
         let worker_track = track.clone();
         let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *active_download_for_resume.borrow_mut() = Some(Arc::clone(&cancel));
+        let worker_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
+            let progress_sender = sender.clone();
             let result = manager
-                .download_track_blocking(&worker_track, cache_directory)
+                .download_track_blocking_with_progress(
+                    &worker_track,
+                    cache_directory,
+                    worker_cancel,
+                    move |downloaded, total| {
+                        let _ = progress_sender
+                            .send(ProviderDownloadMessage::Progress { downloaded, total });
+                    },
+                )
                 .map(|path| (worker_track, path))
                 .map_err(|error| format!("Could not resume provider download: {error:?}"));
-            let _ = sender.send(result);
+            let _ = sender.send(ProviderDownloadMessage::Finished(result));
         });
         if let Some(window) = weak.upgrade() {
+            window.set_download_active(true);
+            window.set_download_progress_text("Resuming interrupted download…".into());
             window.set_provider_search_status(format!("Resuming {}…", track.title).into());
         }
         poll_provider_download(
@@ -509,7 +565,21 @@ fn run_ui(
             receiver,
             Rc::clone(&app),
             provider_cache_for_resume.clone(),
+            Rc::clone(&active_download_for_resume),
         );
+    });
+
+    let weak = window.as_weak();
+    let active_download_for_cancel = Rc::clone(&active_download_cancel);
+    window.on_cancel_provider_download(move || {
+        if let Some(cancel) = active_download_for_cancel.borrow().as_ref() {
+            cancel.store(true, Ordering::Release);
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "Cancelling download; keeping resumable data…".into(),
+                );
+            }
+        }
     });
 
     let weak = window.as_weak();
@@ -1500,6 +1570,18 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn format_download_progress(downloaded: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) if total > 0 => format!(
+            "Downloaded {} of {} ({:.0}%)",
+            format_bytes(downloaded),
+            format_bytes(total),
+            (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+        ),
+        _ => format!("Downloaded {}", format_bytes(downloaded)),
+    }
+}
+
 fn format_timestamp(timestamp_ms: u64) -> String {
     let total_seconds = timestamp_ms / 1000;
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
@@ -1562,19 +1644,30 @@ fn poll_provider_search(
 
 fn poll_provider_download(
     window: slint::Weak<MainWindow>,
-    receiver: Receiver<Result<(Track, std::path::PathBuf), String>>,
+    receiver: Receiver<ProviderDownloadMessage>,
     app: Rc<RefCell<AppRuntime>>,
     cache_directory: std::path::PathBuf,
+    active_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
-            Ok(Ok((track, path))) => {
+            Ok(ProviderDownloadMessage::Progress { downloaded, total }) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_download_progress_text(
+                        format_download_progress(downloaded, total).into(),
+                    );
+                }
+                poll_provider_download(window, receiver, app, cache_directory, active_cancel);
+            }
+            Ok(ProviderDownloadMessage::Finished(Ok((track, path)))) => {
+                *active_cancel.borrow_mut() = None;
                 let mut app = app.borrow_mut();
                 let result = app.play_cached_provider_track(&track, &path);
                 if result.is_ok() {
                     app.open_route(AppRoute::NowPlaying);
                 }
                 if let Some(window) = window.upgrade() {
+                    window.set_download_active(false);
                     match result {
                         Ok(_) => window
                             .set_provider_search_status(format!("Playing {}", track.title).into()),
@@ -1585,18 +1678,22 @@ fn poll_provider_download(
                     sync_navigation(&window, &app);
                 }
             }
-            Ok(Err(error)) => {
+            Ok(ProviderDownloadMessage::Finished(Err(error))) => {
+                *active_cancel.borrow_mut() = None;
                 let _ = app.borrow().reconcile_downloads_in(&cache_directory);
                 if let Some(window) = window.upgrade() {
+                    window.set_download_active(false);
                     window.set_provider_search_status(error.into());
                     sync_navigation(&window, &app.borrow());
                 }
             }
             Err(TryRecvError::Empty) => {
-                poll_provider_download(window, receiver, app, cache_directory)
+                poll_provider_download(window, receiver, app, cache_directory, active_cancel)
             }
             Err(TryRecvError::Disconnected) => {
+                *active_cancel.borrow_mut() = None;
                 if let Some(window) = window.upgrade() {
+                    window.set_download_active(false);
                     window.set_provider_search_status(
                         "Provider download worker stopped unexpectedly.".into(),
                     );
@@ -1791,6 +1888,19 @@ pub fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_progress_is_bounded_and_handles_unknown_total() {
+        assert_eq!(
+            super::format_download_progress(512, Some(1024)),
+            "Downloaded 512 B of 1.0 KB (50%)"
+        );
+        assert_eq!(
+            super::format_download_progress(2048, None),
+            "Downloaded 2.0 KB"
+        );
+        assert!(super::format_download_progress(2048, Some(1024)).ends_with("(100%)"));
+    }
+
     use super::*;
 
     fn track(id: &str, title: &str, artist: &str, album: &str) -> Track {

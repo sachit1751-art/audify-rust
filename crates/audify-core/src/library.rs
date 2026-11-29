@@ -61,6 +61,7 @@ pub enum ProviderError {
     AuthenticationRequired,
     InvalidCredentials,
     RateLimited { retry_after_ms: Option<u64> },
+    Cancelled,
     Unsupported,
     Network(String),
     InvalidResponse(String),

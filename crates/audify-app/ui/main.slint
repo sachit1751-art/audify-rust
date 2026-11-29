@@ -216,6 +216,8 @@ export component MainWindow inherits Window {
     in-out property <string> lyrics-status: "";
     in-out property <[PlaylistRow]> playlist-items: [];
     in-out property <[DownloadRow]> download-items: [];
+    in-out property <bool> download-active: false;
+    in-out property <string> download-progress-text: "";
     in-out property <[TrackRow]> playlist-track-items: [];
     in-out property <[SmartPlaylistRow]> smart-playlist-items: [];
     in-out property <[TrackRow]> smart-playlist-track-items: [];
@@ -299,6 +301,7 @@ export component MainWindow inherits Window {
     callback open-download-manager();
     callback play-downloaded-track(string);
     callback resume-downloaded-track(string);
+    callback cancel-provider-download();
     callback remove-downloaded-track(string);
     callback open-library-collection(string);
     callback open-library-entity(string, string);
@@ -680,6 +683,10 @@ export component MainWindow inherits Window {
                 if root.current-route == "Download Manager" : VerticalBox {
                     spacing: 10px;
                     Text { text: "Offline music"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                    if root.download-active : VerticalBox {
+                        Text { text: root.download-progress-text; color: root.app-muted-text; font-size: 12px; wrap: word-wrap; }
+                        Button { text: "Cancel active download"; clicked => { root.cancel-provider-download(); } }
+                    }
                     if root.download-items.length == 0 : Text { text: "No offline downloads are recorded yet."; color: root.app-muted-text; font-size: 13px; wrap: word-wrap; }
                     for download in root.download-items : Rectangle {
                         height: 66px;
