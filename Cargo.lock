@@ -592,6 +592,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "audify-tv"
+version = "0.1.0"
+dependencies = [
+ "audify-core",
+ "audify-providers",
+ "audify-runtime",
+ "audify-storage",
+ "jni 0.21.1",
+ "slint",
+ "slint-build",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

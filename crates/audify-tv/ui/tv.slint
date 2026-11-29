@@ -1,0 +1,211 @@
+import { Button, HorizontalBox, LineEdit, ScrollView, VerticalBox } from "std-widgets.slint";
+
+export struct TvTrackRow {
+    id: string,
+    title: string,
+    artist: string,
+    album: string,
+}
+
+export component TvWindow inherits Window {
+    title: "Audify TV";
+    width: 1280px;
+    height: 720px;
+    background: #090b10;
+
+    in-out property <string> section: "Home";
+    in-out property <[TvTrackRow]> library-items: [];
+    in-out property <[TvTrackRow]> search-items: [];
+    in-out property <[TvTrackRow]> provider-items: [];
+    in-out property <string> search-query: "";
+    in-out property <string> status: "";
+    in-out property <string> current-title: "Nothing playing";
+    in-out property <string> current-artist: "Choose music from your library or search";
+    in-out property <bool> playing: false;
+
+    callback section-selected(string);
+    callback scan-library();
+    callback local-track-selected(string);
+    callback search-submitted(string);
+    callback provider-search(string, string);
+    callback provider-track-selected(string);
+    callback toggle-play();
+    callback previous-clicked();
+    callback next-clicked();
+
+    VerticalBox {
+        spacing: 0px;
+        Rectangle {
+            height: 76px;
+            background: #11151d;
+            HorizontalBox {
+                padding-left: 34px;
+                padding-right: 34px;
+                alignment: center;
+                spacing: 18px;
+                Text { text: "SWARR"; color: #f3f5f8; font-size: 28px; font-weight: 700; }
+                Text { text: "AUDIFY  /  TV"; color: #8d98a8; font-size: 13px; }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: "MUSIC FOR THE BIG SCREEN"; color: #687385; font-size: 12px; }
+            }
+        }
+
+        HorizontalBox {
+            vertical-stretch: 1;
+            spacing: 0px;
+            Rectangle {
+                width: 224px;
+                background: #0e1219;
+                VerticalBox {
+                    padding-top: 22px;
+                    padding-bottom: 22px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 10px;
+                    Text { text: "BROWSE"; color: #778396; font-size: 12px; font-weight: 700; }
+                    Button { text: "Home"; clicked => { root.section = "Home"; root.section-selected("Home"); } }
+                    Button { text: "Explore"; clicked => { root.section = "Explore"; root.section-selected("Explore"); } }
+                    Button { text: "Library"; clicked => { root.section = "Library"; root.section-selected("Library"); } }
+                    Button { text: "Search"; clicked => { root.section = "Search"; root.section-selected("Search"); } }
+                    Rectangle { height: 18px; }
+                    Text { text: "DEVICE"; color: #778396; font-size: 12px; font-weight: 700; }
+                    Button { text: "Scan music"; clicked => { root.scan-library(); } }
+                    Rectangle { vertical-stretch: 1; }
+                    Text { text: "Use the remote's D-pad to navigate"; color: #647083; font-size: 11px; wrap: word-wrap; }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #090b10;
+                VerticalBox {
+                    padding-top: 34px;
+                    padding-bottom: 34px;
+                    padding-left: 42px;
+                    padding-right: 42px;
+                    spacing: 18px;
+                    if root.section == "Home" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Your music"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Pick up where you left off"; color: #8c97a7; font-size: 16px; }
+                        HorizontalBox {
+                            spacing: 12px;
+                            Button { text: "Open library"; clicked => { root.section = "Library"; root.section-selected("Library"); } }
+                            Button { text: "Find music"; clicked => { root.section = "Search"; root.section-selected("Search"); } }
+                            Button { text: "Scan device"; clicked => { root.scan-library(); } }
+                        }
+                        Text { text: "Recently available on this device"; color: #d9e0e9; font-size: 19px; font-weight: 600; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.library-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.local-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Library" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Library"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Music indexed on this TV"; color: #8c97a7; font-size: 16px; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.library-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.local-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Explore" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Explore"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Search music catalogues and play a result"; color: #8c97a7; font-size: 16px; }
+                        LineEdit {
+                            text <=> root.search-query;
+                            placeholder-text: "Track, artist or album";
+                            accepted => { root.search-submitted(self.text); }
+                        }
+                        HorizontalBox {
+                            spacing: 12px;
+                            Button { text: "Search YouTube Music"; clicked => { root.provider-search("youtube", root.search-query); } }
+                            Button { text: "Search JioSaavn"; clicked => { root.provider-search("jiosaavn", root.search-query); } }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.provider-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.provider-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Search" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Search"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        LineEdit {
+                            text <=> root.search-query;
+                            placeholder-text: "Search your library or music catalogues";
+                            accepted => { root.search-submitted(self.text); }
+                        }
+                        HorizontalBox {
+                            spacing: 12px;
+                            Button { text: "Search library"; clicked => { root.search-submitted(root.search-query); } }
+                            Button { text: "YouTube Music"; clicked => { root.provider-search("youtube", root.search-query); } }
+                            Button { text: "JioSaavn"; clicked => { root.provider-search("jiosaavn", root.search-query); } }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.search-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.local-track-selected(track.id); }
+                                }
+                                for track[index] in root.provider-items : Button {
+                                    text: "Play / download   " + track.title + "     ·     " + track.artist;
+                                    clicked => { root.provider-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    Text { text: root.status; color: #a6c5ff; font-size: 14px; wrap: word-wrap; }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 108px;
+            background: #121720;
+            HorizontalBox {
+                padding-left: 32px;
+                padding-right: 32px;
+                spacing: 18px;
+                alignment: center;
+                VerticalBox {
+                    width: 420px;
+                    alignment: center;
+                    spacing: 4px;
+                    Text { text: root.current-title; color: #f4f6f9; font-size: 19px; font-weight: 600; overflow: elide; }
+                    Text { text: root.current-artist; color: #8e9aaa; font-size: 14px; overflow: elide; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "|◀"; clicked => { root.previous-clicked(); } }
+                Button { text: root.playing ? "Ⅱ" : "▶"; clicked => { root.toggle-play(); } }
+                Button { text: "▶|"; clicked => { root.next-clicked(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: "AUDIFY"; color: #667284; font-size: 12px; }
+            }
+        }
+    }
+}

@@ -13,11 +13,11 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Area | Legacy source inventory | Rust inventory | Status |
 |---|---:|---:|---|
 | Android app module | 4 Kotlin/Java files under `app/src/main/java` | Rust app crate | Partial |
-| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 16 Rust source files across 7 crates | Incomplete |
+| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 22 Rust source files across 8 crates, including independent phone and TV app crates | Incomplete |
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
-| Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
+| Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | Independent `crates/audify-tv` Slint app crate with local library/search/provider playback foundation | Partial; most original TV features remain |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 116 unit tests across current crates after the 2026-11-29 YouTube player-client/cipher parsing work | Partial coverage only |
+| Rust tests | — | 118 unit tests across current crates after the 2026-11-29 independent TV app foundation | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -44,7 +44,7 @@ Reference roots:
 | Listen Together rooms, invites, members and host controls | `core/.../ui/screens/ListenTogether*` | Route/model only; no functional UI or service |
 | Onboarding, permissions, update and feedback flows | `core/.../ui/` and `core/.../data/` | Not migrated |
 | Design system, themes, typography, artwork, motion, accessibility, localization | `sharedUi/.../ui/components/`, `theme/`, `graphics/`, `motion/` | Not migrated |
-| TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Not migrated |
+| TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Partial: independent `crates/audify-tv/ui/tv.slint` implements a 16:9 TV home, Explore, Library and Search layout with D-pad-operable standard Slint buttons, provider/local result lists and a persistent transport bar. `crates/audify-tv/src/lib.rs` binds those screens to `AppRuntime`; original TV detail pages, artist pages, playlists, podcast flows, settings, personalization, dialogs, focus-restoration rules, display refresh-rate controls and spatial audio UI remain unimplemented. D-pad behavior has not yet been device-tested |
 | Watch onboarding, now playing, catalogue and settings | `platforms/wearos/.../wear/ui/` | Not migrated |
 
 The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, local Artists/Albums collections and details, Search with local results and asynchronous YouTube Music/JioSaavn catalogue search plus Play, History, Favorites, a partial Settings hub with Appearance/Downloads/Playback pages, a Download Manager with offline Play/Remove actions, Now Playing, a queue editor with occurrence-aware Play/Move/Remove, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
@@ -93,7 +93,7 @@ Reference roots: `core/app/src/main/java/com/music/audify/data/`, `auth/`, `sour
 | Home-screen widgets | `core/app/src/main/java/com/music/audify/widget/` | Not migrated |
 | Quick Settings tiles | Legacy manifest and tile service declarations | Not migrated |
 | Wear OS companion protocol and watch playback | `platforms/wearos/` and `platforms/tv/.../wear/` | Not migrated |
-| Android TV app and remote-control flows | `platforms/tv/` | Not migrated |
+| Android TV app and remote-control flows | `platforms/tv/` | Partial: `crates/audify-tv/Cargo.toml` defines a separate `com.music.audify.tv` NativeActivity package with Leanback launcher metadata. `crates/audify-tv/src/lib.rs` owns its Rust runtime and UI, scans Android MediaStore via `crates/audify-tv/src/android_media.rs`, opens content URIs, searches local library and YouTube Music/JioSaavn, downloads provider results into its own cache, and starts them through `AppRuntime`/Symphonia/AAudio with previous/play/pause/next controls. Focused TV UI-model tests (2), full workspace tests, Clippy and ARM64/x86_64 target checks pass. No TV APK was built. Not yet migrated: original TV onboarding/auth QR, account/profile, full TV browse/detail/podcast/playlist/settings flows, display/audio personalization, spatial audio, remote focus semantics and TV-specific system integrations. This does not count as TV parity |
 | Listen Together network protocol and room lifecycle | `core/.../data/listentogether/` | Not migrated |
 
 ## Definition of done
@@ -251,6 +251,15 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added `format_stream_url` for direct HTTPS URLs and already-signed `sig`/`signature` values carried in `signatureCipher`/`cipher`. It refuses encrypted `s` fields rather than emitting a URL known to be incomplete. This is safe cipher-field parsing, not player-JS signature or `n` deciphering.
 - Added a regression test for pre-signed cipher acceptance, encrypted signature rejection, and HTTP URL rejection.
 - Validation: `cargo fmt --all`, `cargo test --workspace --offline` (**116 tests**), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, and non-packaging Android workspace checks for `aarch64-linux-android` and `x86_64-linux-android` passed. This confirms compilation for those targets, not live YouTube endpoint playback. No APK/AAB was generated.
+
+### 2026-11-29 — Independent Rust Android TV application foundation
+
+- Added the separate `audify-tv` workspace crate under `crates/audify-tv`, with its own Slint build, UI and Android package metadata (`com.music.audify.tv`, NativeActivity, Leanback launcher category). The original `platforms/tv` Kotlin/Java application remains untouched.
+- Added a 16:9 TV UI in `crates/audify-tv/ui/tv.slint` with Home, Explore, Library and Search sections, D-pad-operable standard controls, local/provider result lists and a persistent transport bar.
+- Added Rust-owned runtime integration in `crates/audify-tv/src/lib.rs`: local library search, asynchronous YouTube Music/JioSaavn catalogue search, provider download/cache/playback, previous/play/pause/next controls, and UI state updates through `AppRuntime`.
+- Added the Android MediaStore/ContentResolver interoperability module at `crates/audify-tv/src/android_media.rs` for permission-aware local indexing and content-URI file descriptors. This is platform API glue; TV app state and feature logic remain Rust-owned.
+- Added TV row-model tests for provider-qualified IDs and missing album metadata. Validation: `cargo fmt --all`, `cargo test --workspace --offline` (**118 tests**), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, and non-packaging Android workspace checks for ARM64 and x86_64 passed.
+- Explicitly incomplete: TV device testing (including D-pad focus traversal), original TV onboarding/authentication, complete home/discovery/detail/library/podcast/settings/personalization screens, spatial audio, display controls, and TV system integrations. This is a functional Rust TV app foundation, not complete TV feature parity. No APK/AAB was generated.
 
 ### 2026-11-29 — Rust-owned settings foundation and category pages
 
