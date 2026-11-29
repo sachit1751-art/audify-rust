@@ -3,7 +3,7 @@ use audify_core::{
     TrackId,
 };
 use audify_playback::RepeatMode;
-use audify_providers::{LrcLibProvider, LrcRedProvider};
+use audify_providers::{LrcLibProvider, LrcRedProvider, YouTubeMusicProvider};
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -700,18 +700,44 @@ fn run_ui(
         let worker_track = track.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = match provider.lyrics_blocking(&worker_track) {
-                Ok(lines) if !lines.is_empty() => Ok((lines, "LRCLIB")),
-                first => match LrcRedProvider::new().lyrics_blocking(&worker_track, None) {
-                    Ok(lines) => Ok((lines, "lrc.red")),
-                    Err(second) => Err(format!("LRCLIB: {first:?}; lrc.red: {second:?}")),
-                },
+            let lrclib = provider.lyrics_blocking(&worker_track);
+            if let Ok(lines) = &lrclib
+                && !lines.is_empty()
+            {
+                let _ = sender.send(Ok((lines.clone(), "LRCLIB")));
+                return;
+            }
+            let lrc_red = LrcRedProvider::new().lyrics_blocking(&worker_track, None);
+            if let Ok(lines) = &lrc_red
+                && !lines.is_empty()
+            {
+                let _ = sender.send(Ok((lines.clone(), "lrc.red")));
+                return;
+            }
+            let youtube = worker_track
+                .id
+                .0
+                .strip_prefix("youtube:")
+                .map(|video_id| YouTubeMusicProvider::new().lyrics_blocking(video_id));
+            let result = match youtube {
+                Some(Ok(lines)) if !lines.is_empty() => Ok((lines, "YouTube Music")),
+                Some(Err(error)) => Err(format!(
+                    "LRCLIB: {lrclib:?}; lrc.red: {lrc_red:?}; YouTube Music: {error:?}"
+                )),
+                _ if lrclib.is_err() || lrc_red.is_err() => Err(format!(
+                    "LRCLIB: {lrclib:?}; lrc.red: {lrc_red:?}; YouTube Music lyrics unavailable"
+                )),
+                _ => Ok((Vec::new(), "none")),
             };
             let _ = sender.send(result);
         });
         if let Some(window) = weak.upgrade() {
             window.set_lyrics_status(
-                format!("Searching LRCLIB for {} — {}…", track.title, track.artist).into(),
+                format!(
+                    "Searching synchronized and catalogue lyrics for {} — {}…",
+                    track.title, track.artist
+                )
+                .into(),
             );
         }
         poll_lyrics_fetch(weak.clone(), receiver, Rc::clone(&app));
@@ -1332,7 +1358,7 @@ fn poll_lyrics_fetch(
                 app.borrow_mut().set_lyrics(lines);
                 if let Some(window) = window.upgrade() {
                     window.set_lyrics_status(if count == 0 {
-                        "LRCLIB has no synchronized lyrics for this recording.".into()
+                        "No lyrics were found in LRCLIB, lrc.red, or YouTube Music.".into()
                     } else {
                         format!("Loaded {count} synchronized lines from {source}.").into()
                     });

@@ -1,4 +1,4 @@
-use audify_core::{MusicProvider, ProviderError, StreamVariant, Track, TrackId};
+use audify_core::{LyricLine, MusicProvider, ProviderError, StreamVariant, Track, TrackId};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -132,6 +132,40 @@ impl YouTubeMusicProvider {
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
         Ok(value)
+    }
+
+    /// Retrieves the unsynchronized lyrics text exposed by the video's YouTube
+    /// Music Lyrics tab. Timed captions are handled separately by transcript APIs.
+    pub async fn lyrics(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
+        if video_id.len() != 11
+            || !video_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(ProviderError::Unavailable);
+        }
+        let next = self
+            .post(
+                "next",
+                json!({"context": Self::context(), "videoId": video_id}),
+            )
+            .await?;
+        let (browse_id, params) =
+            parse_lyrics_browse_endpoint(&next).ok_or(ProviderError::Unavailable)?;
+        let mut body = json!({"context": Self::context(), "browseId": browse_id});
+        if let Some(params) = params {
+            body["params"] = json!(params);
+        }
+        let page = self.post("browse", body).await?;
+        Ok(parse_lyrics_page(&page))
+    }
+
+    pub fn lyrics_blocking(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        runtime.block_on(self.lyrics(video_id))
     }
 }
 
@@ -374,6 +408,86 @@ fn collect_renderers<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
+fn collect_named_objects<'a>(node: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(object) => {
+            if let Some(value) = object.get(name).filter(|value| value.is_object()) {
+                out.push(value);
+            }
+            for child in object.values() {
+                collect_named_objects(child, name, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_named_objects(child, name, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn youtube_text(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        Value::Array(items) => items.iter().map(youtube_text).collect(),
+        Value::Object(object) => {
+            if let Some(text) = object
+                .get("text")
+                .or_else(|| object.get("simpleText"))
+                .and_then(Value::as_str)
+            {
+                text.to_owned()
+            } else {
+                object.values().map(youtube_text).collect()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn parse_lyrics_browse_endpoint(next: &Value) -> Option<(String, Option<String>)> {
+    let mut tabs = Vec::new();
+    collect_named_objects(next, "tabRenderer", &mut tabs);
+    let selected = tabs.iter().find(|tab| {
+        let title = tab.get("title").map(youtube_text).unwrap_or_default();
+        title.eq_ignore_ascii_case("lyrics")
+    });
+    let mut endpoints = Vec::new();
+    if let Some(tab) = selected {
+        collect_named_objects(tab, "browseEndpoint", &mut endpoints);
+    }
+    if endpoints.is_empty() {
+        collect_named_objects(next, "browseEndpoint", &mut endpoints);
+    }
+    let endpoint = endpoints.first()?;
+    let browse_id = endpoint.get("browseId")?.as_str()?.to_owned();
+    let params = endpoint
+        .get("params")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((browse_id, params))
+}
+
+fn parse_lyrics_page(page: &Value) -> Vec<LyricLine> {
+    let mut shelves = Vec::new();
+    collect_named_objects(page, "musicDescriptionShelfRenderer", &mut shelves);
+    let text = shelves
+        .first()
+        .and_then(|shelf| shelf.get("description"))
+        .map(youtube_text)
+        .unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| LyricLine {
+            start_ms: 0,
+            text: line.to_owned(),
+            words: Vec::new(),
+        })
+        .collect()
+}
+
 fn runs_text(value: &Value) -> String {
     value
         .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
@@ -480,6 +594,34 @@ mod tests {
         assert_eq!(
             parse_player_audio_formats(&response),
             Err(ProviderError::AuthenticationRequired)
+        );
+    }
+
+    #[test]
+    fn extracts_youtube_music_lyrics_tab_browse_endpoint() {
+        let next = json!({"contents":{"singleColumnMusicWatchNextResultsRenderer":{"tabbedRenderer":{"watchNextTabbedResultsRenderer":{"tabs":[
+            {"tabRenderer":{"title":"Up next","endpoint":{"browseEndpoint":{"browseId":"UP_NEXT"}}}},
+            {"tabRenderer":{"title":"Lyrics","endpoint":{"browseEndpoint":{"browseId":"MPLY_TEST","params":"lyrics-params"}}}}
+        ]}}}}});
+        assert_eq!(
+            parse_lyrics_browse_endpoint(&next),
+            Some(("MPLY_TEST".into(), Some("lyrics-params".into())))
+        );
+    }
+
+    #[test]
+    fn parses_real_youtube_music_lyrics_tab_fixture_as_unsynced_lines() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../platforms/web/fixtures/lyrics/youtube-music-lyrics-tab.json"
+        ))
+        .unwrap();
+        let lines = parse_lyrics_page(&fixture);
+        assert!(lines.len() >= 20);
+        assert_eq!(lines[0].text, "Come on, come on");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.start_ms == 0 && line.words.is_empty())
         );
     }
 }
