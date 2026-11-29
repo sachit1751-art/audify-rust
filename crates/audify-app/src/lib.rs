@@ -717,6 +717,40 @@ fn run_ui(
         }
     });
 
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_remove_skip_segment(move |index| {
+        let result = (|| {
+            let app = app.borrow();
+            let track = app
+                .view_state()
+                .map_err(|_| "Could not read current track")?
+                .current_track
+                .ok_or("No track is currently selected")?;
+            let mut segments = app
+                .skip_segments_for_track(&track.id)
+                .map_err(|_| "Could not load saved skip ranges")?;
+            let index = usize::try_from(index).map_err(|_| "Invalid skip range index")?;
+            if index >= segments.len() {
+                return Err("Skip range no longer exists");
+            }
+            segments.remove(index);
+            app.set_skip_segments_for_track(&track.id, &segments)
+                .map_err(|_| "Could not save skip ranges")
+        })();
+        if let Some(window) = weak.upgrade() {
+            window.set_scan_status(
+                if result.is_ok() {
+                    "Skip range removed."
+                } else {
+                    "Could not remove skip range."
+                }
+                .into(),
+            );
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
     #[cfg(target_os = "android")]
     if let Some(android_app) = platform_app {
         let weak = window.as_weak();
@@ -1566,7 +1600,9 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
     let skip_segment_rows = state
         .current_skip_segments
         .iter()
-        .map(|segment| SkipSegmentRow {
+        .enumerate()
+        .map(|(index, segment)| SkipSegmentRow {
+            index: index as i32,
             start: SharedString::from(format_skip_timestamp(segment.start_ms)),
             end: SharedString::from(format_skip_timestamp(segment.end_ms)),
         })

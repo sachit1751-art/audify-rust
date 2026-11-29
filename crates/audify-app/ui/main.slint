@@ -22,6 +22,7 @@ export struct LyricRow {
 }
 
 export struct SkipSegmentRow {
+    index: int,
     start: string,
     end: string,
 }
@@ -293,6 +294,7 @@ export component MainWindow inherits Window {
     callback fetch-lyrics();
     callback add-skip-segment(string, string);
     callback clear-skip-segments();
+    callback remove-skip-segment(int);
     callback create-playlist(string);
     callback rename-playlist(int, string);
     callback delete-playlist(int);
@@ -1099,10 +1101,15 @@ export component MainWindow inherits Window {
                         Button { text: "Add"; clicked => { root.add-skip-segment(root.skip-segment-start, root.skip-segment-end); } }
                     }
                     if root.skip-segment-items.length == 0 : Text { text: "No skip ranges saved."; color: root.app-muted-text; font-size: 11px; }
-                    for segment in root.skip-segment-items : Text {
-                        text: segment.start + " – " + segment.end;
-                        color: root.app-text;
-                        font-size: 12px;
+                    for segment in root.skip-segment-items : HorizontalBox {
+                        Text {
+                            text: segment.start + " – " + segment.end;
+                            color: root.app-text;
+                            font-size: 12px;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Button { text: "Remove"; clicked => { root.remove-skip-segment(segment.index); } }
                     }
                     if root.skip-segment-items.length > 0 : Button { text: "Clear all ranges"; clicked => { root.clear-skip-segments(); } }
                 }
