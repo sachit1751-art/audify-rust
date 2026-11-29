@@ -1,6 +1,6 @@
 use audify_core::{
     AppDestination, AppRoute, AppTab, LyricLine, SkipSegment, SmartPlaylistDefinition,
-    SmartPlaylistSort, StreamVariant, Track, TrackId, format_skip_timestamp, parse_skip_timestamp,
+    SmartPlaylistSort, StreamVariant, Track, TrackId, format_skip_timestamp,
 };
 use audify_playback::{AudioEngine, PreparedAudio, RepeatMode};
 use audify_providers::{LrcLibProvider, LrcRedProvider, YouTubeMusicProvider};
@@ -648,11 +648,33 @@ fn run_ui(
     });
 
     let weak = window.as_weak();
+    window.on_skip_range_changed(move |start, end| {
+        if let Some(window) = weak.upgrade()
+            && start.is_finite()
+            && end.is_finite()
+            && start >= 0.0
+            && end > start
+        {
+            window.set_skip_range_label(
+                format!(
+                    "In {} – Out {}",
+                    format_skip_timestamp(start.round() as u64),
+                    format_skip_timestamp(end.round() as u64),
+                )
+                .into(),
+            );
+        }
+    });
+
+    let weak = window.as_weak();
     let app = Rc::clone(&runtime);
     window.on_add_skip_segment(move |start, end| {
-        let result = (|| {
-            let start_ms = parse_skip_timestamp(start.as_str()).ok_or("Invalid start time")?;
-            let end_ms = parse_skip_timestamp(end.as_str()).ok_or("Invalid end time")?;
+        let result = (|| -> Result<u64, &'static str> {
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end < 0.0 {
+                return Err("Skip range values must be finite and non-negative");
+            }
+            let start_ms = start.round() as u64;
+            let end_ms = end.round() as u64;
             if end_ms <= start_ms {
                 return Err("End time must be after start time");
             }
@@ -668,22 +690,27 @@ fn run_ui(
             let mut segments = app
                 .skip_segments_for_track(&track.id)
                 .map_err(|_| "Could not load saved skip ranges")?;
-            if segments.len() >= audify_core::MAX_SKIP_SEGMENTS_PER_TRACK {
-                return Err("This track already has the maximum of 25 ranges");
-            }
             segments.push(SkipSegment { start_ms, end_ms });
             app.set_skip_segments_for_track(&track.id, &segments)
                 .map_err(|_| "Could not save skip ranges")?;
-            Ok(())
+            Ok(track.duration_ms.unwrap_or(15_000).min(15_000))
         })();
         if let Some(window) = weak.upgrade() {
             match result {
-                Ok(()) => {
-                    window.set_skip_segment_start("".into());
-                    window.set_skip_segment_end("".into());
+                Ok(default_end_ms) => {
+                    window.set_skip_segment_start_ms(0.0);
+                    window.set_skip_segment_end_ms(default_end_ms as f32);
+                    window.set_skip_range_label(
+                        format!(
+                            "In {} – Out {}",
+                            format_skip_timestamp(0),
+                            format_skip_timestamp(default_end_ms)
+                        )
+                        .into(),
+                    );
                     window.set_editing_skip_segment_index(-1);
                     window.set_scan_status(
-                        "Skip range saved. Automatic seeking is not enabled yet.".into(),
+                        "Skip range saved. Playback will skip this section automatically.".into(),
                     );
                 }
                 Err(message) => window.set_scan_status(message.into()),
@@ -695,9 +722,12 @@ fn run_ui(
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
     window.on_save_skip_segment(move |index, start, end| {
-        let result = (|| {
-            let start_ms = parse_skip_timestamp(start.as_str()).ok_or("Invalid start time")?;
-            let end_ms = parse_skip_timestamp(end.as_str()).ok_or("Invalid end time")?;
+        let result = (|| -> Result<u64, &'static str> {
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end < 0.0 {
+                return Err("Skip range values must be finite and non-negative");
+            }
+            let start_ms = start.round() as u64;
+            let end_ms = end.round() as u64;
             if end_ms <= start_ms {
                 return Err("End time must be after start time");
             }
@@ -719,17 +749,24 @@ fn run_ui(
             }
             segments[index] = SkipSegment { start_ms, end_ms };
             app.set_skip_segments_for_track(&track.id, &segments)
-                .map_err(|_| "Could not save skip ranges")
+                .map_err(|_| "Could not save skip ranges")?;
+            Ok(track.duration_ms.unwrap_or(15_000).min(15_000))
         })();
         if let Some(window) = weak.upgrade() {
             match result {
-                Ok(()) => {
-                    window.set_skip_segment_start("".into());
-                    window.set_skip_segment_end("".into());
-                    window.set_editing_skip_segment_index(-1);
-                    window.set_scan_status(
-                        "Skip range updated. Automatic seeking is not enabled yet.".into(),
+                Ok(default_end_ms) => {
+                    window.set_skip_segment_start_ms(0.0);
+                    window.set_skip_segment_end_ms(default_end_ms as f32);
+                    window.set_skip_range_label(
+                        format!(
+                            "In {} – Out {}",
+                            format_skip_timestamp(0),
+                            format_skip_timestamp(default_end_ms)
+                        )
+                        .into(),
                     );
+                    window.set_editing_skip_segment_index(-1);
+                    window.set_scan_status("Skip range updated.".into());
                 }
                 Err(message) => window.set_scan_status(message.into()),
             }
@@ -904,6 +941,24 @@ fn run_ui(
             && let Ok(state) = app.view_state()
         {
             window.set_playing(state.is_playing);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_seek_to(move |position_ms| {
+        let mut app = app.borrow_mut();
+        match app.seek_to_ms(position_ms.max(0.0).round() as u64) {
+            Ok(()) => {
+                if let Some(window) = weak.upgrade() {
+                    sync_navigation(&window, &app);
+                }
+            }
+            Err(error) => {
+                if let Some(window) = weak.upgrade() {
+                    window.set_scan_status(format!("Seek failed: {error:?}").into());
+                }
+            }
         }
     });
 
@@ -1280,6 +1335,7 @@ fn run_ui(
     });
 
     sync_navigation(&window, &runtime.borrow());
+    schedule_playback_clock(window.as_weak(), Rc::clone(&runtime));
     #[cfg(target_os = "android")]
     if let (Some(session), Some(commands)) = (media_session.as_ref(), media_commands) {
         let active = Rc::new(std::cell::Cell::new(false));
@@ -1299,6 +1355,41 @@ fn run_ui(
         let _ = session.stop();
     }
     result
+}
+
+fn schedule_playback_clock(weak_window: slint::Weak<MainWindow>, app: Rc<RefCell<AppRuntime>>) {
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        let (changed, clock) = {
+            let mut app = app.borrow_mut();
+            let changed = app.tick_playback().unwrap_or(false);
+            let playback = app.playback();
+            let clock = playback.current_track().cloned().map(|track| {
+                let position_ms = playback.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                (track, position_ms, playback.is_playing())
+            });
+            (changed, clock)
+        };
+        if let Some(window) = weak_window.upgrade() {
+            if let Some((track, position_ms, playing)) = clock {
+                window.set_track_title(track.title.into());
+                window.set_artist_name(track.artist.into());
+                window.set_playing(playing);
+                window.set_playback_position_ms(position_ms as f32);
+                let duration_ms = track.duration_ms.unwrap_or_default();
+                window.set_playback_duration_ms(duration_ms as f32);
+                window.set_playback_progress(if duration_ms == 0 {
+                    0.0
+                } else {
+                    (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+                });
+            }
+            if changed {
+                window.set_scan_status("Skipped configured section.".into());
+                sync_navigation(&window, &app.borrow());
+            }
+        }
+        schedule_playback_clock(weak_window, app);
+    });
 }
 
 #[cfg(target_os = "android")]
@@ -1653,6 +1744,8 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
             index: index as i32,
             start: SharedString::from(format_skip_timestamp(segment.start_ms)),
             end: SharedString::from(format_skip_timestamp(segment.end_ms)),
+            start_ms: segment.start_ms as f32,
+            end_ms: segment.end_ms as f32,
         })
         .collect::<Vec<_>>();
     window.set_skip_segment_items(ModelRc::new(VecModel::from(skip_segment_rows)));
@@ -1671,6 +1764,21 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
     window.set_search_results(track_rows(&search_results, &state.favorites));
     window.set_player_visible(state.current_track.is_some());
     if let Some(track) = state.current_track {
+        if window.get_skip_editor_track_id() != track.id.0.as_str() {
+            let default_end_ms = track.duration_ms.unwrap_or(15_000).min(15_000);
+            window.set_skip_editor_track_id(track.id.0.clone().into());
+            window.set_skip_segment_start_ms(0.0);
+            window.set_skip_segment_end_ms(default_end_ms as f32);
+            window.set_editing_skip_segment_index(-1);
+            window.set_skip_range_label(
+                format!(
+                    "In {} – Out {}",
+                    format_skip_timestamp(0),
+                    format_skip_timestamp(default_end_ms)
+                )
+                .into(),
+            );
+        }
         window.set_track_title(track.title.into());
         window.set_artist_name(track.artist.into());
         window.set_playing(state.is_playing);
@@ -1681,6 +1789,11 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
                 (state.position_ms as f32 / duration as f32).clamp(0.0, 1.0)
             });
         window.set_playback_progress(progress);
+        window.set_playback_position_ms(state.position_ms as f32);
+        window.set_playback_duration_ms(track.duration_ms.unwrap_or_default() as f32);
+    } else {
+        window.set_playback_position_ms(0.0);
+        window.set_playback_duration_ms(0.0);
     }
     window.set_loading(false);
 }

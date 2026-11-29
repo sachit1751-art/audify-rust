@@ -325,6 +325,17 @@ impl PlaybackSession {
             .map_or(Duration::ZERO, AudioEngine::elapsed)
     }
 
+    pub fn seek_to_ms(&self, position_ms: u64) -> Result<(), AudioError> {
+        let position_ms = self
+            .current_track()
+            .and_then(|track| track.duration_ms)
+            .map_or(position_ms, |duration| position_ms.min(duration));
+        self.engine
+            .as_ref()
+            .ok_or_else(|| AudioError::Seek("no active audio engine".into()))?
+            .seek_to_ms(position_ms)
+    }
+
     pub fn current_track(&self) -> Option<&Track> {
         self.queue.current().map(|entry| &entry.track)
     }

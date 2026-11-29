@@ -332,9 +332,10 @@ mod tests {
 
         let url = range_server(wav);
         let source = HttpRangeSource::open(&url).unwrap();
-        let (mut format, mut decoder, track_id, sample_rate, channels) =
+        let (mut format, mut decoder, track_id, sample_rate, channels, time_base) =
             super::super::open_decoder(Box::new(source), std::path::Path::new("stream.wav"))
                 .unwrap();
+        assert!(time_base.is_some());
         assert_eq!(sample_rate, 44_100);
         assert_eq!(channels, 2);
         let packet = format.next_packet().unwrap();

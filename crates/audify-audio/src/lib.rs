@@ -21,10 +21,11 @@ use symphonia::core::{
     audio::SampleBuffer,
     codecs::{Decoder, DecoderOptions},
     errors::Error as DecodeError,
-    formats::{FormatOptions, FormatReader},
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
+    units::{Time, TimeBase},
 };
 
 mod http_range;
@@ -40,6 +41,7 @@ pub enum AudioError {
     UnsupportedOutputFormat(String),
     UnsupportedInput(String),
     Decode(String),
+    Seek(String),
 }
 
 impl std::fmt::Display for AudioError {
@@ -54,6 +56,7 @@ impl std::fmt::Display for AudioError {
             }
             Self::UnsupportedInput(error) => write!(f, "unsupported audio input: {error}"),
             Self::Decode(error) => write!(f, "audio decode error: {error}"),
+            Self::Seek(error) => write!(f, "audio seek error: {error}"),
         }
     }
 }
@@ -95,6 +98,8 @@ pub struct AudioEngine {
     worker: Option<JoinHandle<()>>,
     sample_rate: u32,
     channels: u16,
+    seek: Arc<SeekControl>,
+    seekable: bool,
 }
 
 /// Decoder/container preparation completed off the UI thread. The native
@@ -107,6 +112,49 @@ pub struct PreparedAudio {
     track_id: u32,
     input_rate: u32,
     input_channels: usize,
+    time_base: Option<TimeBase>,
+}
+
+#[derive(Default)]
+struct SeekControl {
+    requested: AtomicU64,
+    target_ms: AtomicU64,
+    worker_stopped: AtomicU64,
+    output_flushed: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+}
+
+#[cfg(any(target_os = "android", feature = "cpal-output", test))]
+fn flush_output_for_seek(consumer: &mut Consumer<f32>, seek: &SeekControl) -> bool {
+    let requested = seek.requested.load(Ordering::Acquire);
+    if requested <= seek.completed.load(Ordering::Acquire) {
+        return false;
+    }
+    if seek.worker_stopped.load(Ordering::Acquire) >= requested {
+        while consumer.pop().is_ok() {}
+        seek.output_flushed.store(requested, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+fn frames_before_target(
+    packet_timestamp: u64,
+    time_base: TimeBase,
+    target_ms: u64,
+    input_rate: u32,
+) -> usize {
+    let packet_time = time_base.calc_time(packet_timestamp);
+    let packet_ms = packet_time.seconds as f64 * 1000.0 + packet_time.frac * 1000.0;
+    let delta_ms = target_ms as f64 - packet_ms;
+    if delta_ms <= 0.0 {
+        0
+    } else {
+        (delta_ms * input_rate as f64 / 1000.0)
+            .ceil()
+            .min(usize::MAX as f64) as usize
+    }
 }
 
 impl AudioEngine {
@@ -157,7 +205,8 @@ impl AudioEngine {
         source: Box<dyn MediaSource>,
         path: &Path,
     ) -> Result<PreparedAudio, AudioError> {
-        let (format, decoder, track_id, input_rate, input_channels) = open_decoder(source, path)?;
+        let (format, decoder, track_id, input_rate, input_channels, time_base) =
+            open_decoder(source, path)?;
         Ok(PreparedAudio {
             path: path.to_path_buf(),
             format,
@@ -165,6 +214,7 @@ impl AudioEngine {
             track_id,
             input_rate,
             input_channels,
+            time_base,
         })
     }
 
@@ -176,7 +226,9 @@ impl AudioEngine {
             track_id,
             input_rate,
             input_channels,
+            time_base,
         } = prepared;
+        let seekable = time_base.is_some();
         let (mut producer, consumer) = RingBuffer::new(RING_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -186,6 +238,7 @@ impl AudioEngine {
 
         let worker_finished = Arc::new(AtomicBool::new(false));
         let drained = Arc::new(AtomicBool::new(false));
+        let seek = Arc::new(SeekControl::default());
         let (stream, output_rate, output_channels) = create_output(
             consumer,
             Arc::clone(&paused),
@@ -193,6 +246,7 @@ impl AudioEngine {
             Arc::clone(&drained),
             Arc::clone(&played_samples),
             Arc::clone(&volume),
+            Arc::clone(&seek),
         )?;
 
         stream.start()?;
@@ -201,6 +255,8 @@ impl AudioEngine {
         let worker_paused = Arc::clone(&paused);
         let worker_frames = Arc::clone(&decoded_frames);
         let worker_finished_flag = Arc::clone(&worker_finished);
+        let worker_seek = Arc::clone(&seek);
+        let worker_played_samples = Arc::clone(&played_samples);
         let worker = thread::Builder::new()
             .name("audify-audio-decode".into())
             .spawn(move || {
@@ -210,12 +266,15 @@ impl AudioEngine {
                     track_id,
                     input_rate,
                     input_channels,
+                    time_base,
                     output_rate,
                     output_channels,
                     &mut producer,
                     &worker_stop,
                     &worker_paused,
                     &worker_frames,
+                    &worker_played_samples,
+                    &worker_seek,
                 );
                 worker_finished_flag.store(true, Ordering::Release);
             })
@@ -232,6 +291,8 @@ impl AudioEngine {
             worker: Some(worker),
             sample_rate: output_rate,
             channels: output_channels,
+            seek,
+            seekable,
         })
     }
 
@@ -245,6 +306,40 @@ impl AudioEngine {
     pub fn set_volume(&self, volume: f32) {
         self.volume
             .store(normalize_volume(volume).to_bits(), Ordering::Release);
+    }
+
+    /// Seeks through the decoder worker. The output callback first drains all
+    /// pre-seek PCM, then the worker performs an accurate container seek and
+    /// decodes/discards preroll before publishing post-seek samples.
+    pub fn seek_to_ms(&self, position_ms: u64) -> Result<(), AudioError> {
+        if !self.seekable {
+            return Err(AudioError::Seek(
+                "audio container does not expose a usable time base".into(),
+            ));
+        }
+        if self.state() == EngineState::Stopped || self.state() == EngineState::Ended {
+            return Err(AudioError::Seek("playback is not active".into()));
+        }
+        self.seek.target_ms.store(position_ms, Ordering::Relaxed);
+        let generation = self.seek.requested.fetch_add(1, Ordering::Release) + 1;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if self.seek.completed.load(Ordering::Acquire) >= generation {
+                if self.seek.failed.load(Ordering::Acquire) >= generation {
+                    return Err(AudioError::Seek(
+                        "container does not support this seek".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            if self.stop.load(Ordering::Acquire) {
+                return Err(AudioError::Seek("playback stopped during seek".into()));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(AudioError::Seek(
+            "timed out waiting for decoder seek".into(),
+        ))
     }
 
     pub fn volume(&self) -> f32 {
@@ -288,7 +383,14 @@ impl Drop for AudioEngine {
     }
 }
 
-type DecoderBundle = (Box<dyn FormatReader>, Box<dyn Decoder>, u32, u32, usize);
+type DecoderBundle = (
+    Box<dyn FormatReader>,
+    Box<dyn Decoder>,
+    u32,
+    u32,
+    usize,
+    Option<TimeBase>,
+);
 
 fn open_decoder(source: Box<dyn MediaSource>, path: &Path) -> Result<DecoderBundle, AudioError> {
     let source = MediaSourceStream::new(source, Default::default());
@@ -318,10 +420,11 @@ fn open_decoder(source: Box<dyn MediaSource>, path: &Path) -> Result<DecoderBund
         .channels
         .ok_or_else(|| AudioError::UnsupportedInput("audio track has no channel layout".into()))?
         .count();
+    let time_base = track.codec_params.time_base;
     let decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|error| AudioError::Decode(error.to_string()))?;
-    Ok((format, decoder, track_id, sample_rate, channels))
+    Ok((format, decoder, track_id, sample_rate, channels, time_base))
 }
 
 #[cfg(all(not(target_os = "android"), feature = "cpal-output"))]
@@ -344,6 +447,7 @@ fn create_output(
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
+    seek: Arc<SeekControl>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     let host = cpal::default_host();
     let device = host
@@ -365,6 +469,7 @@ fn create_output(
             drained,
             played_samples,
             Arc::clone(&volume),
+            Arc::clone(&seek),
         )?,
         SampleFormat::I16 => build_cpal_output::<i16>(
             &device,
@@ -375,6 +480,7 @@ fn create_output(
             drained,
             played_samples,
             Arc::clone(&volume),
+            Arc::clone(&seek),
         )?,
         SampleFormat::U16 => build_cpal_output::<u16>(
             &device,
@@ -385,6 +491,7 @@ fn create_output(
             drained,
             played_samples,
             volume,
+            seek,
         )?,
         format => return Err(AudioError::UnsupportedOutputFormat(format.to_string())),
     };
@@ -401,6 +508,7 @@ fn build_cpal_output<T>(
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
+    seek: Arc<SeekControl>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
@@ -409,6 +517,12 @@ where
         .build_output_stream(
             config,
             move |output: &mut [T], _| {
+                if flush_output_for_seek(&mut consumer, &seek) {
+                    for sample in output {
+                        *sample = T::from_sample(0.0);
+                    }
+                    return;
+                }
                 let volume = f32::from_bits(volume.load(Ordering::Relaxed));
                 if paused.load(Ordering::Relaxed) {
                     for sample in output {
@@ -455,6 +569,7 @@ fn create_output(
     _drained: Arc<AtomicBool>,
     _played_samples: Arc<AtomicU64>,
     _volume: Arc<AtomicU32>,
+    _seek: Arc<SeekControl>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     Err(AudioError::NoOutputDevice)
 }
@@ -476,6 +591,7 @@ struct AndroidCallbackState {
     played_samples: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
     channels: usize,
+    seek: Arc<SeekControl>,
 }
 
 #[cfg(target_os = "android")]
@@ -553,7 +669,9 @@ unsafe extern "C" fn android_audio_callback(
     let state = unsafe { &mut *(user_data.cast::<AndroidCallbackState>()) };
     let sample_count = num_frames as usize * state.channels;
     let output = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), sample_count) };
-    if state.paused.load(Ordering::Relaxed) {
+    if flush_output_for_seek(&mut state.consumer, &state.seek) {
+        output.fill(0.0);
+    } else if state.paused.load(Ordering::Relaxed) {
         output.fill(0.0);
     } else {
         let volume = f32::from_bits(state.volume.load(Ordering::Relaxed));
@@ -583,6 +701,7 @@ fn create_output(
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
+    seek: Arc<SeekControl>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     const AAUDIO_OK: i32 = 0;
     let mut builder = std::ptr::null_mut();
@@ -600,6 +719,7 @@ fn create_output(
         played_samples,
         volume,
         channels: 2,
+        seek,
     });
     let callback_ptr = Box::into_raw(callback_state);
     unsafe {
@@ -658,20 +778,77 @@ fn decode_to_output(
     track_id: u32,
     input_rate: u32,
     input_channels: usize,
+    time_base: Option<TimeBase>,
     output_rate: u32,
     output_channels: u16,
     producer: &mut rtrb::Producer<f32>,
     stop: &AtomicBool,
     paused: &AtomicBool,
     decoded_frames: &AtomicU64,
+    played_samples: &AtomicU64,
+    seek: &SeekControl,
 ) {
     let mut sample_buffer: Option<SampleBuffer<f32>> = None;
     let mut resample_phase = 0_u64;
-    loop {
+    let mut handled_seek = 0_u64;
+    let mut discard_until_ms = None;
+    'decode: loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        while paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+        let requested = seek.requested.load(Ordering::Acquire);
+        if requested > handled_seek {
+            handled_seek = requested;
+            let target_ms = seek.target_ms.load(Ordering::Acquire);
+            seek.worker_stopped.store(requested, Ordering::Release);
+            while seek.output_flushed.load(Ordering::Acquire) < requested
+                && !stop.load(Ordering::Acquire)
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if time_base.is_none() {
+                seek.failed.store(requested, Ordering::Release);
+                seek.completed.store(requested, Ordering::Release);
+                continue;
+            }
+            let seek_time = Time::new(target_ms / 1000, (target_ms % 1000) as f64 / 1000.0);
+            match format.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: seek_time,
+                    track_id: Some(track_id),
+                },
+            ) {
+                Ok(_) => {
+                    decoder.reset();
+                    sample_buffer = None;
+                    resample_phase = 0;
+                    discard_until_ms = Some(target_ms);
+                    let sample_position = (target_ms as u128)
+                        .saturating_mul(output_rate as u128)
+                        .saturating_mul(output_channels as u128)
+                        / 1000;
+                    played_samples.store(
+                        sample_position.min(u64::MAX as u128) as u64,
+                        Ordering::Release,
+                    );
+                    seek.completed.store(requested, Ordering::Release);
+                }
+                Err(error) => {
+                    seek.failed.store(requested, Ordering::Release);
+                    seek.completed.store(requested, Ordering::Release);
+                    let _ = error;
+                }
+            }
+            continue;
+        }
+        while paused.load(Ordering::Acquire)
+            && !stop.load(Ordering::Acquire)
+            && seek.requested.load(Ordering::Acquire) == handled_seek
+        {
             thread::sleep(Duration::from_millis(10));
         }
         if stop.load(Ordering::Acquire) {
@@ -716,16 +893,46 @@ fn decode_to_output(
         };
         buffer.copy_interleaved_ref(decoded);
         let samples = buffer.samples();
+        let frames_to_discard = discard_until_ms
+            .zip(time_base)
+            .map(|(target, base)| frames_before_target(packet.ts(), base, target, input_rate))
+            .unwrap_or(0);
+        if frames_to_discard >= samples.len() / input_channels.max(1) && discard_until_ms.is_some()
+        {
+            continue 'decode;
+        }
+        let mut packet_frame_index = 0_usize;
         for frame in samples.chunks(input_channels.max(1)) {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            while paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            if seek.requested.load(Ordering::Acquire) != handled_seek
+                && paused.load(Ordering::Acquire)
+            {
+                continue 'decode;
+            }
+            while paused.load(Ordering::Acquire)
+                && !stop.load(Ordering::Acquire)
+                && seek.requested.load(Ordering::Acquire) == handled_seek
+            {
                 thread::sleep(Duration::from_millis(10));
             }
             if stop.load(Ordering::Acquire) {
                 return;
             }
+            if seek.requested.load(Ordering::Acquire) != handled_seek
+                && paused.load(Ordering::Acquire)
+            {
+                continue 'decode;
+            }
+            if packet_frame_index < frames_to_discard {
+                packet_frame_index += 1;
+                continue;
+            }
+            if discard_until_ms.is_some() {
+                discard_until_ms = None;
+            }
+            packet_frame_index += 1;
             let mono = frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32;
             let (left, right) = if frame.len() == 1 {
                 (mono, mono)
@@ -835,10 +1042,11 @@ mod tests {
         std::fs::write(&path, wav).unwrap();
 
         let result = (|| {
-            let (mut format, mut decoder, track_id, sample_rate, channels) =
+            let (mut format, mut decoder, track_id, sample_rate, channels, time_base) =
                 open_decoder(Box::new(File::open(&path)?), &path)?;
             assert_eq!(sample_rate, 44_100);
             assert_eq!(channels, 2);
+            assert!(time_base.is_some());
             let packet = format
                 .next_packet()
                 .map_err(|error| AudioError::Decode(error.to_string()))?;
@@ -850,6 +1058,133 @@ mod tests {
             samples.copy_interleaved_ref(decoded);
             assert_eq!(samples.samples().len(), 4);
             assert!(samples.samples().iter().all(|sample| sample.is_finite()));
+            Ok::<(), AudioError>(())
+        })();
+        let _ = std::fs::remove_file(path);
+        result.unwrap();
+    }
+
+    #[test]
+    fn seek_preroll_discards_only_frames_before_the_requested_timestamp() {
+        let time_base = TimeBase::new(1, 1_000);
+        assert_eq!(frames_before_target(1_200, time_base, 1_250, 48_000), 2_400);
+        assert_eq!(frames_before_target(1_300, time_base, 1_250, 48_000), 0);
+        assert_eq!(frames_before_target(1_000, time_base, 1_000, 48_000), 0);
+    }
+
+    #[test]
+    fn seek_output_flush_waits_until_decoder_stops_and_discards_stale_pcm() {
+        let (mut producer, mut consumer) = RingBuffer::new(8);
+        producer.push(0.1).unwrap();
+        producer.push(0.2).unwrap();
+        let seek = SeekControl::default();
+        seek.requested.store(1, Ordering::Release);
+        assert!(!flush_output_for_seek(&mut consumer, &seek));
+        assert_eq!(seek.output_flushed.load(Ordering::Acquire), 0);
+        seek.worker_stopped.store(1, Ordering::Release);
+        assert!(flush_output_for_seek(&mut consumer, &seek));
+        assert_eq!(seek.output_flushed.load(Ordering::Acquire), 1);
+        assert!(consumer.pop().is_err());
+        seek.completed.store(1, Ordering::Release);
+        assert!(!flush_output_for_seek(&mut consumer, &seek));
+    }
+
+    #[test]
+    fn decoder_seek_flushes_old_pcm_and_starts_at_requested_media_time() {
+        let path = std::env::temp_dir().join(format!("audify-seek-{}.wav", std::process::id()));
+        let frames = 96_000_u32;
+        let mut pcm = Vec::with_capacity(frames as usize * 4);
+        for frame in 0..frames {
+            let sample = (frame % 30_000) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36_u32 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&192_000_u32.to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        std::fs::write(&path, wav).unwrap();
+
+        let result = (|| {
+            let (mut format, mut decoder, track_id, input_rate, input_channels, time_base) =
+                open_decoder(Box::new(File::open(&path)?), &path)?;
+            let time_base =
+                time_base.ok_or_else(|| AudioError::Seek("missing time base".into()))?;
+            let (mut producer, mut consumer) = RingBuffer::new(RING_CAPACITY);
+            let stop = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(AtomicBool::new(true));
+            let decoded_frames = Arc::new(AtomicU64::new(0));
+            let played_samples = Arc::new(AtomicU64::new(0));
+            let seek = Arc::new(SeekControl::default());
+            seek.target_ms.store(500, Ordering::Relaxed);
+            seek.requested.store(1, Ordering::Release);
+            let worker_stop = Arc::clone(&stop);
+            let worker_frames = Arc::clone(&decoded_frames);
+            let worker_played = Arc::clone(&played_samples);
+            let worker_seek = Arc::clone(&seek);
+            let worker_paused = Arc::clone(&paused);
+            let worker = thread::spawn(move || {
+                decode_to_output(
+                    &mut format,
+                    decoder.as_mut(),
+                    track_id,
+                    input_rate,
+                    input_channels,
+                    Some(time_base),
+                    48_000,
+                    2,
+                    &mut producer,
+                    &worker_stop,
+                    &worker_paused,
+                    &worker_frames,
+                    &worker_played,
+                    &worker_seek,
+                );
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while seek.worker_stopped.load(Ordering::Acquire) < 1
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(seek.worker_stopped.load(Ordering::Acquire), 1);
+            assert!(flush_output_for_seek(&mut consumer, &seek));
+            while seek.completed.load(Ordering::Acquire) < 1 && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(seek.completed.load(Ordering::Acquire), 1);
+            assert_eq!(played_samples.load(Ordering::Acquire), 48_000);
+            paused.store(false, Ordering::Release);
+
+            let first = loop {
+                if let Ok(sample) = consumer.pop() {
+                    break sample;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "decoder did not produce post-seek PCM"
+                );
+                thread::sleep(Duration::from_millis(1));
+            };
+            let expected = 24_000_f32 / 32_768.0;
+            assert!(
+                (first - expected).abs() < 0.0001,
+                "first sample {first} != {expected}"
+            );
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap();
             Ok::<(), AudioError>(())
         })();
         let _ = std::fs::remove_file(path);

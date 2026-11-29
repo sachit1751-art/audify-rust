@@ -84,6 +84,7 @@ pub struct AppRuntime {
     restored_track_id: Option<TrackId>,
     restored_position_ms: u64,
     lyrics: LyricsTimeline,
+    last_auto_skipped: Option<(TrackId, u64)>,
 }
 
 impl AppRuntime {
@@ -126,6 +127,7 @@ impl AppRuntime {
             restored_track_id,
             restored_position_ms,
             lyrics,
+            last_auto_skipped: None,
         };
         app.reconcile_downloads()?;
         Ok(app)
@@ -656,11 +658,9 @@ impl AppRuntime {
         track_id: &TrackId,
         segments: &[SkipSegment],
     ) -> RuntimeResult<()> {
-        if segments.len() > MAX_SKIP_SEGMENTS_PER_TRACK
-            || segments.iter().any(|segment| !segment.is_valid())
-        {
+        if segments.iter().any(|segment| !segment.is_valid()) {
             return Err(StorageError::InvalidValue(
-                "skip ranges must be valid and contain at most 25 entries",
+                "skip ranges must contain only valid intervals",
             )
             .into());
         }
@@ -671,6 +671,12 @@ impl AppRuntime {
             .and_then(|value| value.as_object().cloned())
             .unwrap_or_default();
         let normalized = normalize_skip_segments(segments);
+        if normalized.len() > MAX_SKIP_SEGMENTS_PER_TRACK {
+            return Err(StorageError::InvalidValue(
+                "skip ranges must contain at most 25 distinct intervals",
+            )
+            .into());
+        }
         if normalized.is_empty() {
             value.remove(&track_id.0);
         } else {
@@ -808,6 +814,48 @@ impl AppRuntime {
     pub fn resume(&mut self) -> RuntimeResult<()> {
         self.playback.resume();
         self.persist_playback_state()
+    }
+
+    pub fn seek_to_ms(&mut self, position_ms: u64) -> RuntimeResult<()> {
+        self.playback.seek_to_ms(position_ms)?;
+        self.last_auto_skipped = None;
+        self.persist_playback_state()
+    }
+
+    /// Called by the UI's playback clock. Automatically jumps over the active
+    /// half-open range once, while preserving pause/play state in the decoder.
+    pub fn tick_playback(&mut self) -> RuntimeResult<bool> {
+        if !self.playback.is_playing() {
+            return Ok(false);
+        }
+        let Some(track) = self.playback.current_track() else {
+            return Ok(false);
+        };
+        let track_id = track.id.clone();
+        let duration_ms = track.duration_ms;
+        let position_ms = self.playback.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let segments = self.skip_segments_for_track(&track_id)?;
+        let Some(segment) = audify_core::active_skip_segment(&segments, position_ms, duration_ms)
+        else {
+            if self
+                .last_auto_skipped
+                .as_ref()
+                .is_some_and(|(last_track, start_ms)| {
+                    last_track == &track_id && position_ms < *start_ms
+                })
+            {
+                self.last_auto_skipped = None;
+            }
+            return Ok(false);
+        };
+        let key = (track_id, segment.start_ms);
+        if self.last_auto_skipped.as_ref() == Some(&key) {
+            return Ok(false);
+        }
+        self.playback.seek_to_ms(segment.end_ms)?;
+        self.last_auto_skipped = Some(key);
+        self.persist_playback_state()?;
+        Ok(true)
     }
 
     pub fn play_next(&mut self) -> RuntimeResult<Option<u64>> {
@@ -1215,6 +1263,26 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(app.set_skip_segments_for_track(&id, &excessive).is_err());
         assert_eq!(app.skip_segments_for_track(&id).unwrap(), saved);
+    }
+
+    #[test]
+    fn skip_range_limit_applies_after_overlap_normalization() {
+        let app = runtime();
+        let id = TrackId("local:one".into());
+        let overlapping = (0..=MAX_SKIP_SEGMENTS_PER_TRACK)
+            .map(|index| SkipSegment {
+                start_ms: index as u64 * 10,
+                end_ms: 10_000 + index as u64,
+            })
+            .collect::<Vec<_>>();
+        app.set_skip_segments_for_track(&id, &overlapping).unwrap();
+        assert_eq!(
+            app.skip_segments_for_track(&id).unwrap(),
+            vec![SkipSegment {
+                start_ms: 0,
+                end_ms: 10_025
+            }]
+        );
     }
 
     #[test]

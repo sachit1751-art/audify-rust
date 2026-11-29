@@ -1,4 +1,4 @@
-import { Button, HorizontalBox, LineEdit, VerticalBox } from "std-widgets.slint";
+import { Button, HorizontalBox, LineEdit, Slider, VerticalBox } from "std-widgets.slint";
 
 export struct TrackRow {
     id: string,
@@ -25,6 +25,89 @@ export struct SkipSegmentRow {
     index: int,
     start: string,
     end: string,
+    start_ms: float,
+    end_ms: float,
+}
+
+component SkipRangeEditor inherits Rectangle {
+    in property <float> duration-ms: 1;
+    in-out property <float> start-ms: 0;
+    in-out property <float> end-ms: 1;
+    in property <color> accent: #a6c5ff;
+    in property <color> track-color: #292d35;
+    in property <color> handle-color: #ffffff;
+    property <int> active-handle: -1;
+    callback changed(float, float);
+    height: 42px;
+    background: transparent;
+
+    Rectangle {
+        x: 8px;
+        y: (parent.height - 4px) / 2;
+        width: max(0px, parent.width - 16px);
+        height: 4px;
+        border-radius: 2px;
+        background: root.track-color;
+    }
+    Rectangle {
+        x: 8px + (parent.width - 16px) * clamp(root.start-ms / max(root.duration-ms, 1), 0, 1);
+        y: (parent.height - 4px) / 2;
+        width: max(0px, (parent.width - 16px) * clamp((root.end-ms - root.start-ms) / max(root.duration-ms, 1), 0, 1));
+        height: 4px;
+        background: root.accent;
+    }
+    Rectangle {
+        x: 8px + (parent.width - 16px) * clamp(root.start-ms / max(root.duration-ms, 1), 0, 1) - 7px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.handle-color;
+        border-width: 2px;
+        border-color: root.accent;
+    }
+    Rectangle {
+        x: 8px + (parent.width - 16px) * clamp(root.end-ms / max(root.duration-ms, 1), 0, 1) - 7px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.handle-color;
+        border-width: 2px;
+        border-color: root.accent;
+    }
+    TouchArea {
+        enabled: root.duration-ms > 100;
+        width: parent.width;
+        height: parent.height;
+        pointer-event(event) => {
+            if (event.button != PointerEventButton.left) { return; }
+            if (event.kind == PointerEventKind.down) {
+                let position = clamp((self.mouse-x - 8px) / max(root.width - 16px, 1px), 0, 1) * root.duration-ms;
+                let start-distance = abs(position - root.start-ms);
+                let end-distance = abs(position - root.end-ms);
+                root.active-handle = start-distance <= end-distance ? 0 : 1;
+                if (root.active-handle == 0) {
+                    root.start-ms = min(position, root.end-ms - 100);
+                } else {
+                    root.end-ms = max(position, root.start-ms + 100);
+                }
+                root.changed(root.start-ms, root.end-ms);
+            } else if (event.kind == PointerEventKind.up) {
+                root.active-handle = -1;
+            }
+        }
+        moved => {
+            if (root.active-handle < 0) { return; }
+            let position = clamp((self.mouse-x - 8px) / max(root.width - 16px, 1px), 0, 1) * root.duration-ms;
+            if (root.active-handle == 0) {
+                root.start-ms = min(position, root.end-ms - 100);
+            } else {
+                root.end-ms = max(position, root.start-ms + 100);
+            }
+            root.changed(root.start-ms, root.end-ms);
+        }
+    }
 }
 
 export struct PlaylistRow {
@@ -220,8 +303,10 @@ export component MainWindow inherits Window {
     in-out property <[QueueRow]> queue-rows: [];
     in-out property <[LyricRow]> lyric-items: [];
     in-out property <[SkipSegmentRow]> skip-segment-items: [];
-    in-out property <string> skip-segment-start: "";
-    in-out property <string> skip-segment-end: "";
+    in-out property <float> skip-segment-start-ms: 0;
+    in-out property <float> skip-segment-end-ms: 15000;
+    in-out property <string> skip-range-label: "In 00:00 – Out 00:15";
+    in-out property <string> skip-editor-track-id: "";
     in-out property <int> editing-skip-segment-index: -1;
     in-out property <string> lyrics-status: "";
     in-out property <[PlaylistRow]> playlist-items: [];
@@ -259,6 +344,8 @@ export component MainWindow inherits Window {
     in-out property <string> track-title: "";
     in-out property <string> artist-name: "";
     in-out property <float> playback-progress: 0;
+    in-out property <float> playback-position-ms: 0;
+    in-out property <float> playback-duration-ms: 0;
     in property <color> app-background: settings-theme-mode == "light" ? #f6f6f8 : #0d0e11;
     in property <color> app-surface: settings-theme-mode == "light" ? #ffffff : #191b20;
     in property <color> app-accent: settings-theme-mode == "light" ? #315caa : #a6c5ff;
@@ -273,6 +360,7 @@ export component MainWindow inherits Window {
     callback back-clicked();
     callback player-expand-clicked();
     callback play-clicked();
+    callback seek-to(float);
     callback listen-together-clicked();
     callback favorite-clicked(string);
     callback track-selected(string);
@@ -293,8 +381,9 @@ export component MainWindow inherits Window {
     callback queue-move(string, int);
     callback lyrics-clicked();
     callback fetch-lyrics();
-    callback add-skip-segment(string, string);
-    callback save-skip-segment(int, string, string);
+    callback add-skip-segment(float, float);
+    callback save-skip-segment(int, float, float);
+    callback skip-range-changed(float, float);
     callback clear-skip-segments();
     callback remove-skip-segment(int);
     callback create-playlist(string);
@@ -1068,11 +1157,13 @@ export component MainWindow inherits Window {
                     }
                     Text { text: root.track-title; color: root.app-text; font-size: 22px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
                     Text { text: root.artist-name; color: root.app-muted-text; font-size: 14px; horizontal-alignment: center; }
-                    Rectangle {
-                        height: 4px;
-                        background: root.app-selected-surface;
-                        border-radius: 2px;
-                        Rectangle { width: parent.width * root.playback-progress; height: parent.height; background: root.app-accent; border-radius: 2px; }
+                    Slider {
+                        enabled: root.playback-duration-ms > 0;
+                        minimum: 0;
+                        maximum: max(root.playback-duration-ms, 1);
+                        value <=> root.playback-position-ms;
+                        height: 32px;
+                        released(value) => { root.seek-to(value); }
                     }
                     HorizontalBox {
                         alignment: center;
@@ -1095,19 +1186,31 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { height: 1px; background: root.app-selected-surface; }
                     Text { text: "Skip sections"; color: root.app-text; font-size: 16px; font-weight: 650; }
-                    Text { text: "Add a time range to skip during this track."; color: root.app-muted-text; font-size: 11px; }
-                    HorizontalBox {
-                        spacing: 6px;
-                        LineEdit { horizontal-stretch: 1; text <=> root.skip-segment-start; placeholder-text: "From 0:30"; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.skip-segment-end; placeholder-text: "To 0:45"; }
-                        Button {
-                            text: root.editing-skip-segment-index >= 0 ? "Save" : "Add";
-                            clicked => {
-                                if root.editing-skip-segment-index >= 0 {
-                                    root.save-skip-segment(root.editing-skip-segment-index, root.skip-segment-start, root.skip-segment-end);
-                                } else {
-                                    root.add-skip-segment(root.skip-segment-start, root.skip-segment-end);
-                                }
+                    Text { text: "Drag either handle to set the in and out points."; color: root.app-muted-text; font-size: 11px; }
+                    SkipRangeEditor {
+                        duration-ms: root.playback-duration-ms;
+                        start-ms <=> root.skip-segment-start-ms;
+                        end-ms <=> root.skip-segment-end-ms;
+                        accent: root.app-accent;
+                        track-color: root.app-selected-surface;
+                        changed(start, end) => {
+                            root.skip-segment-start-ms = start;
+                            root.skip-segment-end-ms = end;
+                            root.skip-range-changed(start, end);
+                        }
+                    }
+                    Text {
+                        text: root.skip-range-label;
+                        color: root.app-muted-text;
+                        font-size: 11px;
+                    }
+                    Button {
+                        text: root.editing-skip-segment-index >= 0 ? "Save range" : "Add range";
+                        clicked => {
+                            if root.editing-skip-segment-index >= 0 {
+                                root.save-skip-segment(root.editing-skip-segment-index, root.skip-segment-start-ms, root.skip-segment-end-ms);
+                            } else {
+                                root.add-skip-segment(root.skip-segment-start-ms, root.skip-segment-end-ms);
                             }
                         }
                     }
@@ -1124,8 +1227,9 @@ export component MainWindow inherits Window {
                         Button {
                             text: "Edit";
                             clicked => {
-                                root.skip-segment-start = segment.start;
-                                root.skip-segment-end = segment.end;
+                                root.skip-segment-start-ms = segment.start_ms;
+                                root.skip-segment-end-ms = segment.end_ms;
+                                root.skip-range-label = "In " + segment.start + " – Out " + segment.end;
                                 root.editing-skip-segment-index = segment.index;
                             }
                         }
