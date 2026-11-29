@@ -141,21 +141,25 @@ impl JioSaavnProvider {
     async fn song_details(&self, song_id: &str) -> Result<RawSong, ProviderError> {
         let url = self.endpoint("song.getDetails", &[("pids", song_id)])?;
         let root = self.get_json(url).await?;
-        let item = root
-            .get("songs")
-            .and_then(Value::as_array)
-            .and_then(|songs| songs.first())
-            .or_else(|| root.get(song_id))
-            .or_else(|| {
-                root.as_object()
-                    .and_then(|object| object.values().find(|value| value.is_object()))
-            })
-            .ok_or_else(|| {
-                ProviderError::InvalidResponse("JioSaavn returned no song details".into())
-            })?;
-        serde_json::from_value(item.clone())
-            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+        parse_song_details(&root, song_id)
     }
+}
+
+fn parse_song_details(root: &Value, song_id: &str) -> Result<RawSong, ProviderError> {
+    let item = root
+        .get("songs")
+        .and_then(Value::as_array)
+        .and_then(|songs| songs.first())
+        .or_else(|| root.get(song_id))
+        .or_else(|| {
+            root.as_object()
+                .and_then(|object| object.values().find(|value| value.is_object()))
+        })
+        .ok_or_else(|| {
+            ProviderError::InvalidResponse("JioSaavn returned no song details".into())
+        })?;
+    serde_json::from_value(item.clone())
+        .map_err(|error| ProviderError::InvalidResponse(error.to_string()))
 }
 
 #[async_trait::async_trait]
@@ -358,6 +362,31 @@ mod tests {
             track.artwork_url.as_deref(),
             Some("https://img.example/500x500.jpg")
         );
+    }
+
+    #[test]
+    fn parses_both_supported_jiosaavn_song_details_envelopes() {
+        let song = serde_json::json!({
+            "id": "song-2",
+            "title": "After Hours",
+            "more_info": { "encrypted_media_url": "ciphertext", "320kbps": "true" }
+        });
+        let keyed =
+            parse_song_details(&serde_json::json!({"song-2": song.clone()}), "song-2").unwrap();
+        let enveloped =
+            parse_song_details(&serde_json::json!({"songs": [song]}), "song-2").unwrap();
+        assert_eq!(keyed.id, "song-2");
+        assert_eq!(enveloped.id, "song-2");
+        assert_eq!(keyed.more_info.encrypted_media_url, "ciphertext");
+        assert!(is_true(&enveloped.more_info.has_320));
+    }
+
+    #[test]
+    fn rejects_empty_jiosaavn_song_details_payloads() {
+        assert!(matches!(
+            parse_song_details(&serde_json::json!({}), "missing"),
+            Err(ProviderError::InvalidResponse(_))
+        ));
     }
 
     #[test]

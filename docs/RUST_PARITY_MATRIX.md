@@ -17,7 +17,7 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 86 unit tests across current crates after the 2026-11-29 JioSaavn provider work | Partial coverage only |
+| Rust tests | — | 88 unit tests across current crates after the 2026-11-29 JioSaavn response-validation work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -163,8 +163,8 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added a Rust `JioSaavnProvider` using the existing provider trait and HTTP client stack. It implements `search.getResults` parsing, provider-qualified track IDs, artist/album/duration/artwork mapping, `song.getDetails`, and `StreamVariant` resolution.
 - Ported JioSaavn's DES-ECB/PKCS5 media URL decryption and catalogue-confirmed `_320` rendition selection, preserving signed URL query parameters and refusing known 48/96 kbps streams as non-upgrades.
 - Registered JioSaavn in the default Rust runtime and added a background-thread catalogue search action to the Slint Search screen. The UI clearly labels results as catalogue-only while stream-to-audio-engine playback remains unimplemented.
-- Added unit tests for response mapping, DES round-trip decryption, bitrate rendition selection/query preservation, invalid ciphertext, and foreign track IDs.
-- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (86 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, and Android workspace checks for `aarch64-linux-android` and `x86_64-linux-android` passed. YouTube/Innertube, provider authentication, stream-to-player integration, downloads, and other sources remain open.
+- Added unit tests for response mapping, both supported `song.getDetails` response envelopes, empty detail payloads, DES round-trip decryption, bitrate rendition selection/query preservation, invalid ciphertext, and foreign track IDs.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (88 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, and Android workspace checks for `aarch64-linux-android` and `x86_64-linux-android` passed. YouTube/Innertube, provider authentication, stream-to-player integration, downloads, and other sources remain open.
 
 ### 2026-11-29 — Rust-owned settings foundation and category pages
 
