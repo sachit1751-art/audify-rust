@@ -113,7 +113,7 @@ impl AppRuntime {
             database,
             navigator: AppNavigator::default(),
             playback,
-            providers: ProviderManager::with_jiosaavn(),
+            providers: ProviderManager::with_youtube_and_jiosaavn(),
             playback_speed: if playback_speed.is_finite() && (0.5..=2.0).contains(&playback_speed) {
                 playback_speed
             } else {
@@ -915,7 +915,7 @@ mod tests {
         .unwrap();
         app.register_provider(Arc::new(provider));
         let view = app.view_state().unwrap();
-        assert_eq!(view.providers.len(), 2);
+        assert_eq!(view.providers.len(), 3);
         let subsonic = view
             .providers
             .iter()
@@ -926,8 +926,14 @@ mod tests {
             .iter()
             .find(|provider| provider.id == "jiosaavn")
             .unwrap();
+        let youtube = view
+            .providers
+            .iter()
+            .find(|provider| provider.id == "youtube")
+            .unwrap();
         assert!(subsonic.configured);
         assert!(jiosaavn.configured);
+        assert!(youtube.configured);
     }
 
     #[test]

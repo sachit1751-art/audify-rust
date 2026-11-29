@@ -1,5 +1,6 @@
 mod jiosaavn;
 mod subsonic;
+mod youtube;
 
 use std::{
     path::{Path, PathBuf},
@@ -22,6 +23,7 @@ use hyper_util::{
 
 pub use jiosaavn::JioSaavnProvider;
 pub use subsonic::{SubsonicConfig, SubsonicProvider};
+pub use youtube::YouTubeMusicProvider;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderInfo {
@@ -49,6 +51,12 @@ impl ProviderManager {
     pub fn with_jiosaavn() -> Self {
         let mut manager = Self::new();
         manager.register(Arc::new(JioSaavnProvider::new()));
+        manager
+    }
+
+    pub fn with_youtube_and_jiosaavn() -> Self {
+        let mut manager = Self::with_jiosaavn();
+        manager.register(Arc::new(YouTubeMusicProvider::new()));
         manager
     }
 

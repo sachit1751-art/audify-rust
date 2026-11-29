@@ -253,6 +253,7 @@ export component MainWindow inherits Window {
     callback search-changed(string);
     callback search-submitted(string);
     callback search-jiosaavn(string);
+    callback search-youtube(string);
     callback provider-track-selected(string);
     callback scan-library-clicked();
     callback previous-clicked();
@@ -730,6 +731,7 @@ export component MainWindow inherits Window {
                         accepted => { root.search-submitted(self.text); }
                     }
                     Button { text: "Search JioSaavn"; clicked => { root.search-jiosaavn(root.search-query); } }
+                    Button { text: "Search YouTube Music"; clicked => { root.search-youtube(root.search-query); } }
                     if root.provider-search-status != "" : Text {
                         text: root.provider-search-status;
                         color: root.app-muted-text;

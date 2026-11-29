@@ -1,0 +1,393 @@
+use audify_core::{MusicProvider, ProviderError, StreamVariant, Track, TrackId};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Method, Request, StatusCode,
+    header::{ACCEPT, CONTENT_TYPE, USER_AGENT},
+};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
+use serde_json::{Value, json};
+use url::Url;
+
+const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
+const CLIENT_VERSION: &str = "1.20260707.12.00";
+const CLIENT_NAME: &str = "67";
+const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+
+type YouTubeHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// Anonymous YouTube Music catalogue and direct-format stream adapter.
+///
+/// This intentionally does not pretend to support authenticated account actions,
+/// decipher signatureCipher, or PoToken-gated player responses yet.
+pub struct YouTubeMusicProvider {
+    client: YouTubeHttpClient,
+}
+
+impl Default for YouTubeMusicProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl YouTubeMusicProvider {
+    pub fn new() -> Self {
+        let connector = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .build();
+        Self {
+            client: Client::builder(TokioExecutor::new()).build(connector),
+        }
+    }
+
+    fn context() -> Value {
+        json!({"client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": CLIENT_VERSION,
+            "hl": "en",
+            "gl": "IN"
+        }, "user": {"lockedSafetyMode": false}, "request": {"useSsl": true}})
+    }
+
+    async fn post(&self, endpoint: &str, body: Value) -> Result<Value, ProviderError> {
+        let mut url = Url::parse(&format!("{API_BASE}/{endpoint}"))
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("prettyPrint", "false")
+            .append_pair("hl", "en");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(url.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-Origin", "https://music.youtube.com")
+            .header("X-YouTube-Client-Name", CLIENT_NAME)
+            .header("X-YouTube-Client-Version", CLIENT_VERSION)
+            .body(Full::new(Bytes::from(body.to_string())))
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: None,
+            });
+        }
+        if !status.is_success() {
+            return Err(ProviderError::HttpStatus(status.as_u16()));
+        }
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?
+            .to_bytes();
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(ProviderError::InvalidResponse(
+                "YouTube response exceeds 16 MiB".into(),
+            ));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+    }
+}
+
+#[async_trait::async_trait]
+impl MusicProvider for YouTubeMusicProvider {
+    fn provider_id(&self) -> &'static str {
+        "youtube"
+    }
+    fn display_name(&self) -> &'static str {
+        "YouTube Music"
+    }
+    fn is_configured(&self) -> bool {
+        true
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let response = self
+            .post(
+                "search",
+                json!({"context": Self::context(), "query": query.trim()}),
+            )
+            .await?;
+        parse_search_tracks(&response)
+    }
+
+    async fn resolve_stream(&self, track: &Track) -> Result<Vec<StreamVariant>, ProviderError> {
+        let video_id = track
+            .id
+            .0
+            .strip_prefix("youtube:")
+            .ok_or(ProviderError::Unavailable)?;
+        if video_id.is_empty() || video_id.len() > 64 {
+            return Err(ProviderError::Unavailable);
+        }
+        let response = self
+            .post(
+                "player",
+                json!({
+                    "context": Self::context(),
+                    "videoId": video_id,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true
+                }),
+            )
+            .await?;
+        let status = response
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if status == "LOGIN_REQUIRED" {
+            return Err(ProviderError::AuthenticationRequired);
+        }
+        if status != "OK" {
+            return Err(ProviderError::Unavailable);
+        }
+        let mut variants = Vec::new();
+        for format in response
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(
+                response
+                    .pointer("/streamingData/formats")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+        {
+            let mime = format
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .map(|value| value.split(';').next().unwrap_or(value));
+            if !mime.is_some_and(|value| value.starts_with("audio/")) {
+                continue;
+            }
+            let Some(url) = format.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(parsed) = Url::parse(url) else {
+                continue;
+            };
+            if parsed.scheme() != "https" {
+                continue;
+            }
+            let mime = mime.map(str::to_owned);
+            let bitrate = format
+                .get("bitrate")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value / 1000).ok());
+            let expires_at_epoch_ms = parsed
+                .query_pairs()
+                .find(|(key, _)| key == "expire")
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+                .map(|seconds| seconds.saturating_mul(1000));
+            variants.push(StreamVariant {
+                url: url.to_owned(),
+                mime_type: mime,
+                bitrate,
+                expires_at_epoch_ms,
+            });
+        }
+        variants.sort_by_key(|variant| variant.bitrate.unwrap_or(0));
+        variants.dedup_by(|left, right| left.url == right.url);
+        if variants.is_empty() {
+            return Err(ProviderError::Unsupported);
+        }
+        Ok(variants)
+    }
+}
+
+fn parse_search_tracks(root: &Value) -> Result<Vec<Track>, ProviderError> {
+    let mut renderers = Vec::new();
+    collect_renderers(root, &mut renderers);
+    let mut seen = std::collections::HashSet::new();
+    let mut tracks = Vec::new();
+    for renderer in renderers {
+        let video_id = renderer.pointer("/playlistItemData/videoId")
+            .and_then(Value::as_str)
+            .or_else(|| renderer.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId").and_then(Value::as_str));
+        let Some(video_id) = video_id else {
+            continue;
+        };
+        if !seen.insert(video_id.to_owned()) {
+            continue;
+        }
+        let columns = renderer.get("flexColumns").and_then(Value::as_array);
+        let title = columns
+            .and_then(|items| items.first())
+            .map(runs_text)
+            .unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        let subtitle = columns
+            .and_then(|items| items.get(1))
+            .map(runs_text)
+            .unwrap_or_default();
+        let parts = subtitle
+            .split(" • ")
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>();
+        let duration_ms = parts.last().and_then(|part| parse_duration_ms(part));
+        let artist = parts
+            .iter()
+            .find(|part| {
+                parse_duration_ms(part).is_none()
+                    && !matches!(
+                        part.to_ascii_lowercase().as_str(),
+                        "song" | "video" | "album" | "single" | "episode"
+                    )
+            })
+            .copied()
+            .unwrap_or("Unknown artist")
+            .to_owned();
+        let album = parts
+            .iter()
+            .skip(1)
+            .find(|part| {
+                parse_duration_ms(part).is_none()
+                    && !matches!(
+                        part.to_ascii_lowercase().as_str(),
+                        "song" | "video" | "album" | "single" | "episode"
+                    )
+            })
+            .filter(|candidate| *candidate != &artist)
+            .map(|value| (*value).to_owned());
+        let artwork_url = renderer
+            .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|items| items.last())
+            .and_then(|item| item.get("url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        tracks.push(Track {
+            id: TrackId(format!("youtube:{video_id}")),
+            title,
+            artist,
+            album,
+            duration_ms,
+            artwork_url,
+        });
+    }
+    Ok(tracks)
+}
+
+fn collect_renderers<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(object) => {
+            if let Some(renderer) = object.get("musicResponsiveListItemRenderer") {
+                out.push(renderer);
+            }
+            for child in object.values() {
+                collect_renderers(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_renderers(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn runs_text(value: &Value) -> String {
+    value
+        .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .and_then(Value::as_array)
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|run| run.get("text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_duration_ms(value: &str) -> Option<u64> {
+    let mut parts = value.trim().split(':').rev();
+    let seconds = parts.next()?.parse::<u64>().ok()?;
+    let minutes = parts.next()?.parse::<u64>().ok()?;
+    let hours = parts
+        .next()
+        .map(str::parse::<u64>)
+        .transpose()
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if seconds >= 60 || minutes >= 60 && hours > 0 {
+        return None;
+    }
+    Some(
+        hours
+            .saturating_mul(3_600_000)
+            .saturating_add(minutes.saturating_mul(60_000))
+            .saturating_add(seconds.saturating_mul(1000)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_innertube_search_fixture_into_provider_qualified_tracks() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../platforms/web/fixtures/innertube/search-songs.json"
+        ))
+        .unwrap();
+        let tracks = parse_search_tracks(&fixture).unwrap();
+        assert!(!tracks.is_empty());
+        assert!(
+            tracks
+                .iter()
+                .all(|track| track.id.0.starts_with("youtube:"))
+        );
+        let let_down = tracks
+            .iter()
+            .find(|track| track.title == "Let Down")
+            .unwrap();
+        assert_eq!(let_down.artist, "Radiohead");
+        assert_eq!(let_down.duration_ms, Some(300_000));
+        assert!(
+            let_down
+                .artwork_url
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://"))
+        );
+    }
+
+    #[test]
+    fn ignores_non_track_rows_and_deduplicates_video_ids() {
+        let root = json!({"rows": [
+            {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "abc"}, "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Track"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist • 2:30"}]}}}
+            ]}},
+            {"musicResponsiveListItemRenderer": {"playlistItemData": {"videoId": "abc"}, "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Duplicate"}]}}}
+            ]}},
+            {"musicResponsiveListItemRenderer": {"flexColumns": []}}
+        ]});
+        let tracks = parse_search_tracks(&root).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].duration_ms, Some(150_000));
+    }
+}

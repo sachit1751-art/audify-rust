@@ -350,6 +350,46 @@ fn run_ui(
             receiver,
             Rc::clone(&provider_tracks_for_search),
             Rc::clone(&app),
+            "JioSaavn",
+        );
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    let provider_tracks_for_search = Rc::clone(&provider_tracks);
+    window.on_search_youtube(move |query| {
+        if query.trim().is_empty() {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_results(ModelRc::new(VecModel::from(
+                    Vec::<TrackRow>::new(),
+                )));
+                window.set_provider_search_status(
+                    "Enter a song, artist, or album to search YouTube Music.".into(),
+                );
+            }
+            return;
+        }
+        let manager = app.borrow().providers().clone();
+        provider_tracks_for_search.borrow_mut().clear();
+        let (sender, receiver) = mpsc::channel();
+        let query = query.to_string();
+        std::thread::spawn(move || {
+            let result = manager
+                .search_blocking("youtube", &query)
+                .map_err(|error| format!("YouTube Music search failed: {error:?}"));
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window
+                .set_provider_search_results(ModelRc::new(VecModel::from(Vec::<TrackRow>::new())));
+            window.set_provider_search_status("Searching YouTube Music…".into());
+        }
+        poll_provider_search(
+            weak.clone(),
+            receiver,
+            Rc::clone(&provider_tracks_for_search),
+            Rc::clone(&app),
+            "YouTube Music",
         );
     });
 
@@ -1089,6 +1129,7 @@ fn poll_provider_search(
     receiver: Receiver<Result<Vec<Track>, String>>,
     provider_tracks: Rc<RefCell<Vec<Track>>>,
     app: Rc<RefCell<AppRuntime>>,
+    provider_name: &'static str,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
@@ -1104,7 +1145,7 @@ fn poll_provider_search(
                     let rows = track_rows_vec(&tracks, &[]);
                     window.set_provider_search_results(ModelRc::new(VecModel::from(rows)));
                     window.set_provider_search_status(
-                        format!("{} JioSaavn catalogue results", tracks.len()).into(),
+                        format!("{} {provider_name} catalogue results", tracks.len()).into(),
                     );
                 }
             }
@@ -1114,12 +1155,12 @@ fn poll_provider_search(
                 }
             }
             Err(TryRecvError::Empty) => {
-                poll_provider_search(window, receiver, provider_tracks, app)
+                poll_provider_search(window, receiver, provider_tracks, app, provider_name)
             }
             Err(TryRecvError::Disconnected) => {
                 if let Some(window) = window.upgrade() {
                     window.set_provider_search_status(
-                        "JioSaavn search worker stopped unexpectedly.".into(),
+                        format!("{provider_name} search worker stopped unexpectedly.").into(),
                     );
                 }
             }
