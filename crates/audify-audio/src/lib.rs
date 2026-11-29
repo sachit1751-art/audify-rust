@@ -22,10 +22,12 @@ use symphonia::core::{
     codecs::{Decoder, DecoderOptions},
     errors::Error as DecodeError,
     formats::{FormatOptions, FormatReader},
-    io::MediaSourceStream,
+    io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
 };
+
+mod http_range;
 
 const RING_CAPACITY: usize = 48_000 * 2;
 
@@ -86,6 +88,18 @@ pub struct AudioEngine {
     channels: u16,
 }
 
+/// Decoder/container preparation completed off the UI thread. The native
+/// output stream is created only when this value is installed on the owner
+/// thread, keeping Android AAudio handles on their creation thread.
+pub struct PreparedAudio {
+    path: PathBuf,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    input_rate: u32,
+    input_channels: usize,
+}
+
 impl AudioEngine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AudioError> {
         let path = path.as_ref().to_path_buf();
@@ -96,9 +110,64 @@ impl AudioEngine {
     /// Opens an already-authorized file descriptor, such as one detached from Android's
     /// `ContentResolver`. `source_hint` is used only for decoder format hints.
     pub fn open_file(file: File, source_hint: impl AsRef<Path>) -> Result<Self, AudioError> {
+        Self::start_prepared(Self::prepare_file(file, source_hint)?)
+    }
+
+    pub fn prepare_file(
+        file: File,
+        source_hint: impl AsRef<Path>,
+    ) -> Result<PreparedAudio, AudioError> {
         let path = source_hint.as_ref().to_path_buf();
-        let (mut format, mut decoder, track_id, input_rate, input_channels) =
-            open_decoder(file, &path)?;
+        Self::prepare_source(Box::new(file), &path)
+    }
+
+    /// Opens a remote HTTPS audio resource through a seekable HTTP Range source.
+    /// The signed URL is held only by this live playback session and is never persisted.
+    pub fn open_url(url: &str, source_hint: impl AsRef<Path>) -> Result<Self, AudioError> {
+        Self::start_prepared(Self::prepare_url(url, source_hint)?)
+    }
+
+    pub fn prepare_url(
+        url: &str,
+        source_hint: impl AsRef<Path>,
+    ) -> Result<PreparedAudio, AudioError> {
+        let parsed = url
+            .parse::<hyper::Uri>()
+            .map_err(|error| AudioError::UnsupportedInput(error.to_string()))?;
+        if parsed.scheme_str() != Some("https") || parsed.authority().is_none() {
+            return Err(AudioError::UnsupportedInput(
+                "remote playback requires an HTTPS stream URL".into(),
+            ));
+        }
+        let source = http_range::HttpRangeSource::open(url)
+            .map_err(|error| AudioError::UnsupportedInput(error.to_string()))?;
+        Self::prepare_source(Box::new(source), source_hint.as_ref())
+    }
+
+    fn prepare_source(
+        source: Box<dyn MediaSource>,
+        path: &Path,
+    ) -> Result<PreparedAudio, AudioError> {
+        let (format, decoder, track_id, input_rate, input_channels) = open_decoder(source, path)?;
+        Ok(PreparedAudio {
+            path: path.to_path_buf(),
+            format,
+            decoder,
+            track_id,
+            input_rate,
+            input_channels,
+        })
+    }
+
+    pub fn start_prepared(prepared: PreparedAudio) -> Result<Self, AudioError> {
+        let PreparedAudio {
+            path,
+            mut format,
+            mut decoder,
+            track_id,
+            input_rate,
+            input_channels,
+        } = prepared;
         let (mut producer, consumer) = RingBuffer::new(RING_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -200,8 +269,8 @@ impl Drop for AudioEngine {
 
 type DecoderBundle = (Box<dyn FormatReader>, Box<dyn Decoder>, u32, u32, usize);
 
-fn open_decoder(file: File, path: &Path) -> Result<DecoderBundle, AudioError> {
-    let source = MediaSourceStream::new(Box::new(file), Default::default());
+fn open_decoder(source: Box<dyn MediaSource>, path: &Path) -> Result<DecoderBundle, AudioError> {
+    let source = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
         hint.with_extension(extension);
@@ -677,6 +746,18 @@ mod tests {
     }
 
     #[test]
+    fn prepared_audio_can_be_handed_off_from_a_preparation_worker() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedAudio>();
+    }
+
+    #[test]
+    fn remote_engine_rejects_non_https_stream_urls_before_network_access() {
+        assert!(AudioEngine::open_url("http://media.example/audio", "stream.mp3").is_err());
+        assert!(AudioEngine::open_url("not a URL", "stream.mp3").is_err());
+    }
+
+    #[test]
     fn resampling_phase_preserves_duration_for_common_rates() {
         for input_rate in [8_000_u32, 22_050, 44_100, 48_000, 96_000, 192_000] {
             let mut phase = 0_u64;
@@ -714,7 +795,7 @@ mod tests {
 
         let result = (|| {
             let (mut format, mut decoder, track_id, sample_rate, channels) =
-                open_decoder(File::open(&path)?, &path)?;
+                open_decoder(Box::new(File::open(&path)?), &path)?;
             assert_eq!(sample_rate, 44_100);
             assert_eq!(channels, 2);
             let packet = format

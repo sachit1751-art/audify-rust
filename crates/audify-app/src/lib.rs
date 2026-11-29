@@ -1,8 +1,8 @@
 use audify_core::{
-    AppDestination, AppRoute, AppTab, LyricLine, SmartPlaylistDefinition, SmartPlaylistSort, Track,
-    TrackId,
+    AppDestination, AppRoute, AppTab, LyricLine, SmartPlaylistDefinition, SmartPlaylistSort,
+    StreamVariant, Track, TrackId,
 };
-use audify_playback::RepeatMode;
+use audify_playback::{AudioEngine, PreparedAudio, RepeatMode};
 use audify_providers::{LrcLibProvider, LrcRedProvider, YouTubeMusicProvider};
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
@@ -447,6 +447,61 @@ fn run_ui(
             );
         }
         poll_provider_download(weak.clone(), receiver, Rc::clone(&app));
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    let provider_tracks_for_stream = Rc::clone(&provider_tracks);
+    window.on_provider_stream_selected(move |track_id| {
+        let Some(track) = provider_tracks_for_stream
+            .borrow()
+            .iter()
+            .find(|track| track.id.0 == track_id.as_str())
+            .cloned()
+        else {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "That search result is no longer available. Search again.".into(),
+                );
+            }
+            return;
+        };
+        let manager = app.borrow().providers().clone();
+        let (sender, receiver) = mpsc::channel();
+        let worker_track = track.clone();
+        std::thread::spawn(move || {
+            let result = manager
+                .resolve_stream_blocking(&worker_track)
+                .map_err(|error| format!("Could not resolve provider stream: {error:?}"))
+                .and_then(|variants| {
+                    variants
+                        .into_iter()
+                        .filter(|variant| {
+                            variant
+                                .expires_at_epoch_ms
+                                .is_none_or(|expiry| expiry > now_ms().saturating_add(30_000))
+                        })
+                        .max_by_key(|variant| variant.bitrate.unwrap_or(0))
+                        .ok_or_else(|| "Provider returned no unexpired audio stream.".to_owned())
+                })
+                .and_then(|variant| {
+                    if !variant.url.starts_with("https://") {
+                        return Err("Provider returned a non-HTTPS stream URL.".into());
+                    }
+                    let mime = variant.mime_type.as_deref().unwrap_or("audio/mp4");
+                    let hint = format!("stream.{}", stream_extension(mime));
+                    let prepared = AudioEngine::prepare_url(&variant.url, hint)
+                        .map_err(|error| format!("Could not prepare remote audio: {error:?}"))?;
+                    Ok((worker_track, variant, prepared))
+                });
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window.set_provider_search_status(
+                format!("Opening remote stream: {}…", track.title).into(),
+            );
+        }
+        poll_provider_stream(weak.clone(), receiver, Rc::clone(&app));
     });
 
     let weak = window.as_weak();
@@ -1481,6 +1536,48 @@ fn poll_provider_download(
     });
 }
 
+fn poll_provider_stream(
+    window: slint::Weak<MainWindow>,
+    receiver: Receiver<Result<(Track, StreamVariant, PreparedAudio), String>>,
+    app: Rc<RefCell<AppRuntime>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(75), move || {
+        match receiver.try_recv() {
+            Ok(Ok((track, variant, prepared))) => {
+                let mut app = app.borrow_mut();
+                let result = app.play_provider_stream(&track, variant, prepared);
+                if result.is_ok() {
+                    app.open_route(AppRoute::NowPlaying);
+                }
+                if let Some(window) = window.upgrade() {
+                    match result {
+                        Ok(_) => window.set_provider_search_status(
+                            format!("Streaming {} directly over HTTPS ranges.", track.title).into(),
+                        ),
+                        Err(error) => window.set_provider_search_status(
+                            format!("Remote stream could not be started: {error:?}").into(),
+                        ),
+                    }
+                    sync_navigation(&window, &app);
+                }
+            }
+            Ok(Err(error)) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_provider_search_status(error.into());
+                }
+            }
+            Err(TryRecvError::Empty) => poll_provider_stream(window, receiver, app),
+            Err(TryRecvError::Disconnected) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_provider_search_status(
+                        "Provider stream worker stopped unexpectedly.".into(),
+                    );
+                }
+            }
+        }
+    });
+}
+
 fn poll_lyrics_fetch(
     window: slint::Weak<MainWindow>,
     receiver: Receiver<Result<(Vec<LyricLine>, &'static str), String>>,
@@ -1538,6 +1635,19 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| {
             duration.as_millis().min(u64::MAX as u128) as u64
         })
+}
+
+fn stream_extension(mime_type: &str) -> &'static str {
+    match mime_type.split(';').next().unwrap_or(mime_type).trim() {
+        "audio/mpeg" => "mp3",
+        "audio/aac" | "audio/mp4a-latm" => "aac",
+        "audio/mp4" => "m4a",
+        "audio/webm" => "webm",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/wav" | "audio/wave" => "wav",
+        _ => "audio",
+    }
 }
 
 fn route_label(route: &AppRoute) -> String {

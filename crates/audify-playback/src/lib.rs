@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-pub use audify_audio::AudioError;
-use audify_audio::{AudioEngine, EngineState};
+use audify_audio::EngineState;
+pub use audify_audio::{AudioEngine, AudioError, PreparedAudio};
 use audify_core::{PlaybackQueue, Track};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +21,7 @@ pub enum RepeatMode {
 pub struct PlaybackSession {
     queue: PlaybackQueue,
     local_sources: HashMap<u64, PathBuf>,
+    remote_sources: HashMap<u64, (String, String)>,
     engine: Option<AudioEngine>,
     repeat_mode: RepeatMode,
     shuffle_enabled: bool,
@@ -32,6 +33,7 @@ impl Default for PlaybackSession {
         Self {
             queue: PlaybackQueue::default(),
             local_sources: HashMap::new(),
+            remote_sources: HashMap::new(),
             engine: None,
             repeat_mode: RepeatMode::Off,
             shuffle_enabled: false,
@@ -101,6 +103,42 @@ impl PlaybackSession {
         occurrence
     }
 
+    /// Adds a provider-resolved HTTPS stream to the queue without persisting
+    /// its short-lived signed URL. The URL exists only in this live session.
+    pub fn enqueue_remote(
+        &mut self,
+        track: Track,
+        url: impl Into<String>,
+        mime_type: impl Into<String>,
+    ) -> u64 {
+        let occurrence = self.queue.append(track);
+        self.remote_sources
+            .insert(occurrence, (url.into(), mime_type.into()));
+        if let Some(order) = &mut self.unshuffled_order {
+            order.push(occurrence);
+        }
+        occurrence
+    }
+
+    pub fn insert_next_remote(
+        &mut self,
+        track: Track,
+        url: impl Into<String>,
+        mime_type: impl Into<String>,
+    ) -> u64 {
+        let occurrence = self.queue.insert_next(track);
+        self.remote_sources
+            .insert(occurrence, (url.into(), mime_type.into()));
+        if let Some(order) = &mut self.unshuffled_order {
+            let current = self.queue.current().map(|entry| entry.occurrence_id);
+            let index = current
+                .and_then(|id| order.iter().position(|entry| *entry == id))
+                .map_or(0, |index| index + 1);
+            order.insert(index.min(order.len()), occurrence);
+        }
+        occurrence
+    }
+
     pub fn play_occurrence(&mut self, occurrence_id: u64) -> Result<(), AudioError> {
         if !self
             .queue
@@ -112,10 +150,15 @@ impl PlaybackSession {
                 "queue occurrence no longer exists".into(),
             ));
         }
-        let path = self.local_sources.get(&occurrence_id).ok_or_else(|| {
-            AudioError::UnsupportedInput("queue item has no local-file source".into())
-        })?;
-        let engine = AudioEngine::open(path)?;
+        let engine = if let Some(path) = self.local_sources.get(&occurrence_id) {
+            AudioEngine::open(path)?
+        } else if let Some((url, mime_type)) = self.remote_sources.get(&occurrence_id) {
+            AudioEngine::open_url(url, format!("stream.{}", source_extension(mime_type)))?
+        } else {
+            return Err(AudioError::UnsupportedInput(
+                "queue item has no local or remote audio source".into(),
+            ));
+        };
         self.stop();
         if !self.queue.select(occurrence_id) {
             return Err(AudioError::UnsupportedInput(
@@ -151,6 +194,22 @@ impl PlaybackSession {
         }
         self.engine = Some(engine);
         Ok(())
+    }
+
+    /// Installs an engine prepared on a background worker for a provider URL.
+    /// The URL remains only in this in-memory queue source map.
+    pub fn play_remote_engine(
+        &mut self,
+        track: Track,
+        url: impl Into<String>,
+        mime_type: impl Into<String>,
+        engine: AudioEngine,
+    ) -> u64 {
+        let occurrence = self.enqueue_remote(track, url, mime_type);
+        self.stop();
+        let _ = self.queue.select(occurrence);
+        self.engine = Some(engine);
+        occurrence
     }
 
     pub fn play_next(&mut self) -> Result<Option<u64>, AudioError> {
@@ -268,6 +327,7 @@ impl PlaybackSession {
         let removed = self.queue.remove(occurrence_id).is_some();
         if removed {
             self.local_sources.remove(&occurrence_id);
+            self.remote_sources.remove(&occurrence_id);
             if let Some(order) = &mut self.unshuffled_order {
                 order.retain(|id| *id != occurrence_id);
             }
@@ -288,6 +348,19 @@ impl PlaybackSession {
             self.unshuffled_order = Some(order.to_vec());
         }
         true
+    }
+}
+
+fn source_extension(mime_type: &str) -> &'static str {
+    match mime_type.split(';').next().unwrap_or(mime_type).trim() {
+        "audio/mpeg" => "mp3",
+        "audio/aac" | "audio/mp4a-latm" => "aac",
+        "audio/mp4" => "m4a",
+        "audio/webm" => "webm",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/wav" | "audio/wave" => "wav",
+        _ => "audio",
     }
 }
 
@@ -345,6 +418,27 @@ mod tests {
         assert!(session.remove(occurrence));
         assert!(session.queue().entries().is_empty());
         assert!(!session.remove(occurrence));
+    }
+
+    #[test]
+    fn remote_queue_occurrences_keep_signed_urls_only_in_memory() {
+        let mut session = PlaybackSession::default();
+        let track = track("youtube:remote", "Remote track");
+        let occurrence = session.enqueue_remote(
+            track.clone(),
+            "https://media.example/audio?sig=short-lived",
+            "audio/webm; codecs=opus",
+        );
+        assert_eq!(session.queue().entries()[0].track, track);
+        assert_eq!(
+            session.remote_sources.get(&occurrence),
+            Some(&(
+                "https://media.example/audio?sig=short-lived".into(),
+                "audio/webm; codecs=opus".into()
+            ))
+        );
+        assert!(session.remove(occurrence));
+        assert!(session.remote_sources.is_empty());
     }
 
     #[test]

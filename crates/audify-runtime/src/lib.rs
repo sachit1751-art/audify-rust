@@ -180,6 +180,62 @@ impl AppRuntime {
         Ok(self.providers.resolve_stream(track).await?)
     }
 
+    /// Resolves and starts a provider stream directly through the Rust audio
+    /// engine. The expiring URL is kept in the in-memory queue only; the
+    /// persisted playback snapshot contains the stable track ID, never a URL.
+    pub async fn play_provider_track(&mut self, track: &Track) -> RuntimeResult<u64> {
+        let now = now_ms();
+        let variant = self
+            .resolve_stream(track)
+            .await?
+            .into_iter()
+            .filter(|variant| {
+                variant
+                    .expires_at_epoch_ms
+                    .is_none_or(|expires_at| expires_at > now.saturating_add(30_000))
+            })
+            .max_by_key(|variant| variant.bitrate.unwrap_or(0))
+            .ok_or(ProviderError::Unavailable)?;
+        if !variant.url.starts_with("https://") {
+            return Err(ProviderError::Unsupported.into());
+        }
+        let mime_type = variant.mime_type.as_deref().unwrap_or("audio/mp4");
+        let prepared = audify_playback::AudioEngine::prepare_url(
+            &variant.url,
+            format!("stream.{}", stream_extension(mime_type)),
+        )?;
+        self.play_provider_stream(track, variant, prepared)
+    }
+
+    pub fn play_provider_stream(
+        &mut self,
+        track: &Track,
+        variant: StreamVariant,
+        prepared: audify_playback::PreparedAudio,
+    ) -> RuntimeResult<u64> {
+        let now = now_ms();
+        if !variant.url.starts_with("https://")
+            || variant
+                .expires_at_epoch_ms
+                .is_some_and(|expires_at| expires_at <= now)
+        {
+            return Err(ProviderError::Unavailable.into());
+        }
+        self.database.save_track(track)?;
+        let engine = audify_playback::AudioEngine::start_prepared(prepared)?;
+        let occurrence = self.playback.play_remote_engine(
+            track.clone(),
+            variant.url,
+            variant.mime_type.unwrap_or_else(|| "audio/mp4".into()),
+            engine,
+        );
+        self.restored_track_id = Some(track.id.clone());
+        self.restored_position_ms = 0;
+        self.database.record_play(&track.id, now)?;
+        self.persist_playback_state()?;
+        Ok(occurrence)
+    }
+
     pub async fn resolve_artwork(&self, track: &Track) -> RuntimeResult<Option<String>> {
         Ok(self.providers.resolve_artwork(track).await?)
     }
@@ -730,6 +786,19 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| {
             duration.as_millis().min(u64::MAX as u128) as u64
         })
+}
+
+fn stream_extension(mime_type: &str) -> &'static str {
+    match mime_type.split(';').next().unwrap_or(mime_type).trim() {
+        "audio/mpeg" => "mp3",
+        "audio/aac" | "audio/mp4a-latm" => "aac",
+        "audio/mp4" => "m4a",
+        "audio/webm" => "webm",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/wav" | "audio/wave" => "wav",
+        _ => "audio",
+    }
 }
 
 #[cfg(test)]

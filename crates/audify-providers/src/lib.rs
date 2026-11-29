@@ -112,6 +112,17 @@ impl ProviderManager {
         runtime.block_on(self.search(provider_id, query))
     }
 
+    pub fn resolve_stream_blocking(
+        &self,
+        track: &Track,
+    ) -> Result<Vec<StreamVariant>, ProviderError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        runtime.block_on(self.resolve_stream(track))
+    }
+
     /// Resolves and downloads a provider track into a persistent Rust-owned cache file.
     /// The caller can hand the resulting file to the native audio engine.
     pub async fn download_track(

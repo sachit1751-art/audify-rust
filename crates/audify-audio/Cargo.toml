@@ -11,6 +11,12 @@ cpal-output = ["dep:cpal"]
 [dependencies]
 rtrb = "0.3.5"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "vorbis", "wav", "pcm"] }
+bytes = "1.12"
+http-body-util = "=0.1.4"
+hyper = { version = "1.11", default-features = false, features = ["client", "http1"] }
+hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+tokio = { version = "1.53", features = ["rt", "time", "net", "fs", "io-util"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = { version = "0.18.2", optional = true }
