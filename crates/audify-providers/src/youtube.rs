@@ -215,8 +215,8 @@ impl YouTubeMusicProvider {
             .header(USER_AGENT, user_agent)
             .header("X-YouTube-Client-Name", client_id)
             .header("X-YouTube-Client-Version", client_version);
-        if client_name == "WEB_REMIX" || client_name == "WEB" {
-            let origin = if client_name == "WEB" {
+        if matches!(client_name, "WEB_REMIX" | "WEB" | "MWEB") {
+            let origin = if client_name == "WEB" || client_name == "MWEB" {
                 "https://www.youtube.com"
             } else {
                 "https://music.youtube.com"
@@ -414,12 +414,28 @@ impl MusicProvider for YouTubeMusicProvider {
         if video_id.is_empty() || video_id.len() > 64 {
             return Err(ProviderError::Unavailable);
         }
-        let clients = [
-            ("WEB_REMIX", CLIENT_VERSION, CLIENT_NAME),
-            ("ANDROID_MUSIC", "8.39.42", "21"),
-            ("IOS", "21.26.4", "5"),
-            ("WEB", "2.20260708.00.00", "1"),
-        ];
+        let signed_in = self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .is_some();
+        let clients = if signed_in {
+            [
+                ("WEB_REMIX", CLIENT_VERSION, CLIENT_NAME),
+                ("WEB", "2.20260708.00.00", "1"),
+                ("ANDROID_MUSIC", "8.39.42", "21"),
+                ("IOS", "21.26.4", "5"),
+                ("MWEB", "2.20260708.00.00", "2"),
+            ]
+        } else {
+            [
+                ("WEB_REMIX", CLIENT_VERSION, CLIENT_NAME),
+                ("WEB", "2.20260708.00.00", "1"),
+                ("MWEB", "2.20260708.00.00", "2"),
+                ("ANDROID_MUSIC", "8.39.42", "21"),
+                ("IOS", "21.26.4", "5"),
+            ]
+        };
         let mut last_error = ProviderError::Unavailable;
         for (name, version, id) in clients {
             let response = self
@@ -567,10 +583,10 @@ fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, Pr
         if !mime.is_some_and(|value| value.starts_with("audio/")) {
             continue;
         }
-        let Some(url) = format.get("url").and_then(Value::as_str) else {
+        let Some(url) = format_stream_url(format) else {
             continue;
         };
-        let Ok(parsed) = Url::parse(url) else {
+        let Ok(parsed) = Url::parse(&url) else {
             continue;
         };
         if parsed.scheme() != "https" {
@@ -586,7 +602,7 @@ fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, Pr
             .and_then(|(_, value)| value.parse::<u64>().ok())
             .map(|seconds| seconds.saturating_mul(1000));
         variants.push(StreamVariant {
-            url: url.to_owned(),
+            url,
             mime_type: mime.map(str::to_owned),
             bitrate,
             expires_at_epoch_ms,
@@ -598,6 +614,39 @@ fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, Pr
         return Err(ProviderError::Unsupported);
     }
     Ok(variants)
+}
+
+/// Resolves formats that already carry a usable signature. Encrypted `s`
+/// values are deliberately rejected until the player-JS decipher is ported;
+/// returning an unsigned URL would create a misleading, short-lived stream.
+fn format_stream_url(format: &Value) -> Option<String> {
+    if let Some(url) = format.get("url").and_then(Value::as_str) {
+        return Some(url.to_owned());
+    }
+    let cipher = format
+        .get("signatureCipher")
+        .or_else(|| format.get("cipher"))?
+        .as_str()?;
+    let values = url::form_urlencoded::parse(cipher.as_bytes())
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<std::collections::HashMap<_, _>>();
+    if values.contains_key("s") {
+        return None;
+    }
+    let mut url = Url::parse(values.get("url")?).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let signature = values.get("sig").or_else(|| values.get("signature"))?;
+    let parameter = values.get("sp").map(String::as_str).unwrap_or("signature");
+    if !matches!(parameter, "signature" | "sig") {
+        return None;
+    }
+    if url.query_pairs().any(|(key, _)| key == parameter) {
+        return None;
+    }
+    url.query_pairs_mut().append_pair(parameter, signature);
+    Some(url.into())
 }
 
 fn collect_renderers<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
@@ -962,6 +1011,27 @@ mod tests {
         assert_eq!(variants[0].mime_type.as_deref(), Some("audio/webm"));
         assert_eq!(variants[0].bitrate, Some(160));
         assert_eq!(variants[0].expires_at_epoch_ms, Some(1_900_000_000_000));
+    }
+
+    #[test]
+    fn accepts_pre_signed_signature_cipher_but_never_returns_undeciphered_s_values() {
+        let signed = json!({"signatureCipher": "url=https%3A%2F%2Fmedia.example%2Faudio%3Fexpire%3D1900000000&sp=sig&sig=already-deciphered"});
+        let url = format_stream_url(&signed).unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "sig")
+                .map(|(_, value)| value.into_owned())
+                .as_deref(),
+            Some("already-deciphered")
+        );
+
+        let encrypted = json!({"signatureCipher": "url=https%3A%2F%2Fmedia.example%2Faudio&s=encrypted-signature&sp=sig"});
+        assert_eq!(format_stream_url(&encrypted), None);
+        let insecure =
+            json!({"signatureCipher": "url=http%3A%2F%2Fmedia.example%2Faudio&sig=valid"});
+        assert_eq!(format_stream_url(&insecure), None);
     }
 
     #[test]
