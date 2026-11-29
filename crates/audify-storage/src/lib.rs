@@ -1,4 +1,7 @@
-use audify_core::{MusicLibrary, SmartPlaylistDefinition, SmartPlaylistEngine, Track, TrackId};
+use audify_core::{
+    LyricLine, LyricWord, MusicLibrary, SmartPlaylistDefinition, SmartPlaylistEngine, Track,
+    TrackId,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
@@ -44,6 +47,14 @@ pub struct HistoryRecord {
     pub track_id: TrackId,
     pub last_played_at_ms: u64,
     pub play_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedLyrics {
+    pub track_id: TrackId,
+    pub source: String,
+    pub lines: Vec<LyricLine>,
+    pub fetched_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +313,12 @@ impl AudifyDatabase {
                  query TEXT PRIMARY KEY COLLATE NOCASE NOT NULL,
                  timestamp_ms INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS rust_lyrics_cache (
+                 track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
+                 source TEXT NOT NULL,
+                 lines_json TEXT NOT NULL,
+                 fetched_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS rust_playback_state (
                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                  track_id TEXT,
@@ -461,6 +478,132 @@ impl AudifyDatabase {
             params![track.id.0, track.title, track.artist, track.album, duration, track.artwork_url],
         )?;
         Ok(())
+    }
+
+    /// Persists parsed lyrics without storing source URLs, credentials or raw provider responses.
+    pub fn save_lyrics_cache(&self, cached: &CachedLyrics) -> StorageResult<()> {
+        if cached.source.trim().is_empty()
+            || cached.source.len() > 64
+            || cached.lines.len() > 5_000
+            || cached.lines.iter().any(|line| {
+                line.text.len() > 16_384
+                    || line.words.len() > 1_000
+                    || line.words.iter().any(|word| word.text.len() > 4_096)
+            })
+        {
+            return Err(StorageError::InvalidValue(
+                "lyrics cache entry exceeds supported limits",
+            ));
+        }
+        let lines = cached
+            .lines
+            .iter()
+            .map(|line| {
+                serde_json::json!({
+                    "start_ms": line.start_ms,
+                    "text": line.text,
+                    "words": line.words.iter().map(|word| serde_json::json!({
+                        "start_ms": word.start_ms,
+                        "end_ms": word.end_ms,
+                        "text": word.text,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let serialized = serde_json::to_string(&lines)
+            .map_err(|_| StorageError::InvalidValue("could not serialize lyrics cache"))?;
+        if serialized.len() > 4 * 1024 * 1024 {
+            return Err(StorageError::InvalidValue(
+                "lyrics cache entry exceeds 4 MiB",
+            ));
+        }
+        self.connection.execute(
+            "INSERT INTO rust_lyrics_cache(track_id,source,lines_json,fetched_at_ms) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(track_id) DO UPDATE SET source=excluded.source,lines_json=excluded.lines_json,fetched_at_ms=excluded.fetched_at_ms",
+            params![cached.track_id.0, cached.source, serialized, to_sqlite_int(cached.fetched_at_ms, "lyrics cache timestamp")?],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_lyrics_cache(&self, track_id: &TrackId) -> StorageResult<Option<CachedLyrics>> {
+        let stored: Option<(String, String, i64)> = self
+            .connection
+            .query_row(
+                "SELECT source,lines_json,fetched_at_ms FROM rust_lyrics_cache WHERE track_id=?1",
+                [&track_id.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((source, serialized, fetched_at_ms)) = stored else {
+            return Ok(None);
+        };
+        let values: Vec<serde_json::Value> = serde_json::from_str(&serialized)
+            .map_err(|_| StorageError::InvalidValue("stored lyrics cache is malformed"))?;
+        let mut lines = Vec::with_capacity(values.len());
+        for value in values {
+            let start_ms = value
+                .get("start_ms")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or(StorageError::InvalidValue(
+                    "stored lyric line timestamp is invalid",
+                ))?;
+            let text = value
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(StorageError::InvalidValue(
+                    "stored lyric line text is invalid",
+                ))?
+                .to_owned();
+            let words = value
+                .get("words")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|word| {
+                    Ok(LyricWord {
+                        start_ms: word
+                            .get("start_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .ok_or(StorageError::InvalidValue(
+                                "stored lyric word start is invalid",
+                            ))?,
+                        end_ms: word
+                            .get("end_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .ok_or(StorageError::InvalidValue(
+                                "stored lyric word end is invalid",
+                            ))?,
+                        text: word
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or(StorageError::InvalidValue(
+                                "stored lyric word text is invalid",
+                            ))?
+                            .to_owned(),
+                    })
+                })
+                .collect::<StorageResult<Vec<_>>>()?;
+            lines.push(LyricLine {
+                start_ms,
+                text,
+                words,
+            });
+        }
+        Ok(Some(CachedLyrics {
+            track_id: track_id.clone(),
+            source,
+            lines,
+            fetched_at_ms: u64::try_from(fetched_at_ms).map_err(|_| {
+                StorageError::InvalidValue("stored lyrics cache timestamp is negative")
+            })?,
+        }))
+    }
+
+    pub fn remove_lyrics_cache(&self, track_id: &TrackId) -> StorageResult<bool> {
+        Ok(self.connection.execute(
+            "DELETE FROM rust_lyrics_cache WHERE track_id=?1",
+            [&track_id.0],
+        )? > 0)
     }
 
     /// Stores a stable local source locator separately from display metadata.
@@ -1422,6 +1565,77 @@ mod tests {
         db.save_track(&sample_track()).unwrap();
         let library = db.load_library().unwrap();
         assert_eq!(library.tracks(), &[sample_track()]);
+    }
+
+    #[test]
+    fn lyrics_cache_round_trips_line_and_word_timing_and_updates_source() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let track = sample_track();
+        db.save_track(&track).unwrap();
+        let cached = CachedLyrics {
+            track_id: track.id.clone(),
+            source: "lrc.red".into(),
+            lines: vec![LyricLine {
+                start_ms: 1_000,
+                text: "Hello world".into(),
+                words: vec![
+                    LyricWord {
+                        start_ms: 1_000,
+                        end_ms: 1_350,
+                        text: "Hello".into(),
+                    },
+                    LyricWord {
+                        start_ms: 1_350,
+                        end_ms: 1_900,
+                        text: "world".into(),
+                    },
+                ],
+            }],
+            fetched_at_ms: 1234,
+        };
+        db.save_lyrics_cache(&cached).unwrap();
+        assert_eq!(
+            db.load_lyrics_cache(&track.id).unwrap(),
+            Some(cached.clone())
+        );
+        let mut replacement = cached.clone();
+        replacement.source = "LRCLIB".into();
+        replacement.fetched_at_ms = 2000;
+        db.save_lyrics_cache(&replacement).unwrap();
+        assert_eq!(db.load_lyrics_cache(&track.id).unwrap(), Some(replacement));
+        assert!(db.remove_lyrics_cache(&track.id).unwrap());
+        assert!(db.load_lyrics_cache(&track.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn lyrics_cache_rejects_oversized_and_unknown_track_entries() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let missing = CachedLyrics {
+            track_id: TrackId("local:missing".into()),
+            source: "LRCLIB".into(),
+            lines: vec![],
+            fetched_at_ms: 1,
+        };
+        assert!(matches!(
+            db.save_lyrics_cache(&missing),
+            Err(StorageError::Sqlite(_))
+        ));
+        let track = sample_track();
+        db.save_track(&track).unwrap();
+        let oversized = CachedLyrics {
+            track_id: track.id,
+            source: "LRCLIB".into(),
+            lines: vec![LyricLine {
+                start_ms: 0,
+                text: "x".repeat(16_385),
+                words: vec![],
+            }],
+            fetched_at_ms: 1,
+        };
+        assert!(matches!(
+            db.save_lyrics_cache(&oversized),
+            Err(StorageError::InvalidValue(_))
+        ));
     }
 
     #[test]

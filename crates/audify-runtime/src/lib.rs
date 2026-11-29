@@ -13,7 +13,7 @@ use audify_core::{
 use audify_playback::{PlaybackSession, RepeatMode};
 use audify_providers::{ProviderInfo, ProviderManager};
 use audify_storage::{
-    AudifyDatabase, DownloadRecord, HistoryRecord, PersistedPlaybackState, Playlist,
+    AudifyDatabase, CachedLyrics, DownloadRecord, HistoryRecord, PersistedPlaybackState, Playlist,
     SearchHistoryRecord, StorageError,
 };
 
@@ -400,6 +400,32 @@ impl AppRuntime {
         self.lyrics = LyricsTimeline::new(lines);
         self.lyrics.set_offset_ms(offset);
         let _ = self.lyrics.set_speed_percent(speed);
+    }
+
+    pub fn set_lyrics_for_track(
+        &mut self,
+        track_id: &TrackId,
+        source: &str,
+        lines: Vec<LyricLine>,
+    ) -> RuntimeResult<()> {
+        self.database.save_lyrics_cache(&CachedLyrics {
+            track_id: track_id.clone(),
+            source: source.to_owned(),
+            lines: lines.clone(),
+            fetched_at_ms: now_ms(),
+        })?;
+        self.set_lyrics(lines);
+        Ok(())
+    }
+
+    /// Loads the last successfully fetched lyrics for offline use.
+    pub fn restore_cached_lyrics(&mut self, track_id: &TrackId) -> RuntimeResult<Option<String>> {
+        let Some(cached) = self.database.load_lyrics_cache(track_id)? else {
+            return Ok(None);
+        };
+        let source = cached.source;
+        self.set_lyrics(cached.lines);
+        Ok(Some(source))
     }
 
     pub fn set_lyrics_offset(&mut self, offset_ms: i64) -> RuntimeResult<()> {
@@ -1036,6 +1062,30 @@ mod tests {
                 .as_deref(),
             Some("110")
         );
+    }
+
+    #[test]
+    fn lyrics_are_cached_per_track_and_can_be_restored_offline() {
+        let mut app = runtime();
+        let id = TrackId("local:one".into());
+        let lines = vec![LyricLine {
+            start_ms: 1_250,
+            text: "cached line".into(),
+            words: vec![audify_core::LyricWord {
+                start_ms: 1_250,
+                end_ms: 1_800,
+                text: "cached".into(),
+            }],
+        }];
+        app.set_lyrics_for_track(&id, "lrc.red", lines.clone())
+            .unwrap();
+        app.set_lyrics(Vec::new());
+        assert_eq!(app.view_state().unwrap().lyrics, Vec::new());
+        assert_eq!(
+            app.restore_cached_lyrics(&id).unwrap().as_deref(),
+            Some("lrc.red")
+        );
+        assert_eq!(app.view_state().unwrap().lyrics, lines);
     }
 
     #[test]

@@ -696,6 +696,15 @@ fn run_ui(
             }
             return;
         };
+        if let Ok(Some(source)) = app.borrow_mut().restore_cached_lyrics(&track.id) {
+            if let Some(window) = weak.upgrade() {
+                window.set_lyrics_status(
+                    format!("Loaded cached lyrics from {source} (available offline).").into(),
+                );
+                sync_navigation(&window, &app.borrow());
+            }
+            return;
+        }
         let provider = LrcLibProvider::new();
         let worker_track = track.clone();
         let (sender, receiver) = mpsc::channel();
@@ -740,7 +749,7 @@ fn run_ui(
                 .into(),
             );
         }
-        poll_lyrics_fetch(weak.clone(), receiver, Rc::clone(&app));
+        poll_lyrics_fetch(weak.clone(), receiver, Rc::clone(&app), track.id.clone());
     });
 
     let weak = window.as_weak();
@@ -1350,17 +1359,34 @@ fn poll_lyrics_fetch(
     window: slint::Weak<MainWindow>,
     receiver: Receiver<Result<(Vec<LyricLine>, &'static str), String>>,
     app: Rc<RefCell<AppRuntime>>,
+    track_id: TrackId,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
             Ok(Ok((lines, source))) => {
                 let count = lines.len();
-                app.borrow_mut().set_lyrics(lines);
+                let cache_failed = if count == 0 {
+                    app.borrow_mut().set_lyrics(lines);
+                    false
+                } else {
+                    let cached =
+                        app.borrow_mut()
+                            .set_lyrics_for_track(&track_id, source, lines.clone());
+                    if cached.is_err() {
+                        app.borrow_mut().set_lyrics(lines);
+                    }
+                    cached.is_err()
+                };
                 if let Some(window) = window.upgrade() {
                     window.set_lyrics_status(if count == 0 {
                         "No lyrics were found in LRCLIB, lrc.red, or YouTube Music.".into()
+                    } else if cache_failed {
+                        format!(
+                            "Loaded {count} lines from {source}; offline cache could not be saved."
+                        )
+                        .into()
                     } else {
-                        format!("Loaded {count} synchronized lines from {source}.").into()
+                        format!("Loaded and cached {count} lyric lines from {source}.").into()
                     });
                     sync_navigation(&window, &app.borrow());
                 }
@@ -1370,7 +1396,7 @@ fn poll_lyrics_fetch(
                     window.set_lyrics_status(error.into());
                 }
             }
-            Err(TryRecvError::Empty) => poll_lyrics_fetch(window, receiver, app),
+            Err(TryRecvError::Empty) => poll_lyrics_fetch(window, receiver, app, track_id),
             Err(TryRecvError::Disconnected) => {
                 if let Some(window) = window.upgrade() {
                     window.set_lyrics_status("LRCLIB worker stopped unexpectedly.".into());
