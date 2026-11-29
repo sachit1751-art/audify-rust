@@ -163,6 +163,7 @@ export component MainWindow inherits Window {
     in-out property <[TrackRow]> library-items: [];
     in-out property <[TrackRow]> search-results: [];
     in-out property <[TrackRow]> recent-items: [];
+    in-out property <[TrackRow]> history-items: [];
     in-out property <[ProviderRow]> provider-items: [];
     in-out property <[TrackRow]> queue-items: [];
     in-out property <[LyricRow]> lyric-items: [];
@@ -190,6 +191,7 @@ export component MainWindow inherits Window {
 
     callback tab-selected(string);
     callback search-clicked();
+    callback history-clicked();
     callback back-clicked();
     callback player-expand-clicked();
     callback play-clicked();
@@ -467,6 +469,7 @@ export component MainWindow inherits Window {
                         font-size: 17px;
                         font-weight: 650;
                     }
+                    Button { text: "Full history"; clicked => { root.history-clicked(); } }
                     if root.recent-items.length == 0 : Text {
                         text: "Your listening history will appear here.";
                         color: root.app-muted-text;
@@ -564,6 +567,31 @@ export component MainWindow inherits Window {
                                     TouchArea { width: parent.width; height: parent.height; clicked => { root.favorite-clicked(track.id); } }
                                 }
                             }
+                        }
+                    }
+                }
+                if root.current-route == "History" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: "Listening history"; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.history-items.length == 0 : Text {
+                        text: "Tracks you play will appear here.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    for track in root.history-items : Rectangle {
+                        height: 58px;
+                        background: root.app-surface;
+                        border-radius: 9px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            }
+                            Button { text: "Play"; clicked => { root.track-selected(track.id); } }
                         }
                     }
                 }

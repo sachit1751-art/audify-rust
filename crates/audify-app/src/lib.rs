@@ -54,6 +54,15 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_history_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::History);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_search_changed(move |query| {
         let app = app.borrow();
         let Ok(results) = app.search_library(query.as_str()) else {
@@ -427,6 +436,12 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         .map(|(track, _)| track.clone())
         .collect();
     window.set_recent_items(track_rows(&recent_tracks, &state.favorites));
+    let history_tracks = state
+        .history
+        .iter()
+        .map(|(track, _)| track.clone())
+        .collect::<Vec<_>>();
+    window.set_history_items(track_rows(&history_tracks, &state.favorites));
     let providers = state
         .providers
         .iter()

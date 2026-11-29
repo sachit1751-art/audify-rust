@@ -17,7 +17,7 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 67 unit tests across current crates after the 2026-11-29 playlist work | Partial coverage only |
+| Rust tests | — | 68 unit tests across current crates after the 2026-11-29 history and playlist work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -40,7 +40,7 @@ Reference roots:
 | Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
 | Settings categories, settings search, controls and dialogs | `core/.../ui/screens/SettingsSheet.kt` | Not migrated |
 | Account, scrobbling, profile, Discord, Spotify auth | `core/.../ui/screens/` and `core/.../auth/` | Not migrated |
-| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Not migrated |
+| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Partial history screen: Home entry, recent-first local 500-item list, and play action; remote account history, loading/retry/error states, long-press actions, and swipe-to-queue remain open; other listed features not migrated |
 | Listen Together rooms, invites, members and host controls | `core/.../ui/screens/ListenTogether*` | Route/model only; no functional UI or service |
 | Onboarding, permissions, update and feedback flows | `core/.../ui/` and `core/.../data/` | Not migrated |
 | Design system, themes, typography, artwork, motion, accessibility, localization | `sharedUi/.../ui/components/`, `theme/`, `graphics/`, `motion/` | Not migrated |
@@ -119,4 +119,11 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added the Slint Library playlist manager and playlist-detail route. The UI now exposes create, rename, confirmed delete, open, add-to-active-playlist, move up/down, and remove actions, all dispatched to `AppRuntime` and SQLite rather than local-only placeholder state.
 - Validation: `cargo fmt --all`, `cargo test --workspace --offline` (67 tests), and `git diff --check` passed on Windows.
 - Added `scripts/check-rust-android.ps1` to configure NDK discovery, Android API 26 C/C++ compilers, and Rust linkers consistently for ARM64, x86_64, and ARMv7 non-packaging checks. The workspace cross-check passes for `aarch64-linux-android` and `x86_64-linux-android`. `armv7-linux-androideabi` needs an additional Skia fallback build because the matching prebuilt Skia archive returns HTTP 404; its initial attempts exposed missing `ANDROID_NDK`/target C compiler variables, which are now configured by the script. No APK/AAB packaging is involved.
-- Remaining parity: the Slint Library screen does not yet expose playlist management; this data-layer work is not counted as UI parity. All other rows above remain open until their concrete Rust implementation and validation evidence are recorded.
+- Remaining parity: the local playlist flow is implemented, but the Library still lacks the original album/artist browsing, folders, sorting, pinning, shelves, and complete responsive design. All other rows above remain open until their concrete Rust implementation and validation evidence are recorded.
+
+### 2026-11-29 — Local listening-history screen
+
+- Added a Home-to-History navigation action and a Rust-backed History route in `crates/audify-app/ui/main.slint` and `crates/audify-app/src/lib.rs`.
+- The screen renders the persisted local listening history in most-recent-first order and allows a saved local track to be played again.
+- `AppRuntime::view_state` now loads the legacy local-history retention limit of 500 records. The runtime test verifies route state, ordering metadata, and play-count preservation.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (68 tests), and `git diff --check` passed. Remote YouTube Music history, retry/error states, swipe-to-queue, and long-press actions remain explicitly incomplete.

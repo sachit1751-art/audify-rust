@@ -379,7 +379,8 @@ impl AppRuntime {
             destination: self.navigator.destination(),
             library: library.tracks().to_vec(),
             favorites: self.database.load_favorites()?,
-            history: self.database.load_history(100)?,
+            // Match the legacy local-library history retention limit.
+            history: self.database.load_history(500)?,
             playlists: self.database.list_playlists()?,
             queue: self.playback.queue().entries().to_vec(),
             current_track,
@@ -544,6 +545,24 @@ mod tests {
         assert_eq!(
             app.database().load_search_history().unwrap()[0].id,
             "local:one"
+        );
+    }
+
+    #[test]
+    fn history_route_uses_the_persisted_recent_first_library_history() {
+        let mut app = runtime();
+        let first = TrackId("local:one".into());
+        app.database().record_play(&first, 100).unwrap();
+        app.database().record_play(&first, 300).unwrap();
+        app.open_route(AppRoute::History);
+        let state = app.view_state().unwrap();
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].0.id, first);
+        assert_eq!(state.history[0].1.play_count, 2);
+        assert_eq!(state.history[0].1.last_played_at_ms, 300);
+        assert_eq!(
+            state.destination,
+            AppDestination::Route(app.navigator().routes().last().unwrap().clone())
         );
     }
 
