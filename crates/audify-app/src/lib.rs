@@ -8,6 +8,7 @@ use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -92,6 +93,24 @@ impl DownloadNotifier {
     }
 }
 
+fn watch_batch_cancellation(
+    batch_cancel: Arc<AtomicBool>,
+    item_tokens: Vec<Arc<AtomicBool>>,
+    worker_finished: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        while !worker_finished.load(Ordering::Acquire) {
+            if batch_cancel.load(Ordering::Acquire) {
+                for token in &item_tokens {
+                    token.store(true, Ordering::Release);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
 slint::include_modules!();
 
 fn run_ui(
@@ -111,6 +130,7 @@ fn run_ui(
         .expect("failed to reconcile provider download cache");
     let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
     let active_download_cancel = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
+    let active_download_items = Rc::new(RefCell::new(HashMap::<String, Arc<AtomicBool>>::new()));
     let download_notifier = DownloadNotifier::new(platform_app.as_ref());
     #[cfg(target_os = "android")]
     let media_session =
@@ -493,6 +513,7 @@ fn run_ui(
     let provider_tracks_for_play = Rc::clone(&provider_tracks);
     let provider_cache_for_play = provider_cache_directory.clone();
     let active_download_for_play = Rc::clone(&active_download_cancel);
+    let active_items_for_play = Rc::clone(&active_download_items);
     let notifier_for_play = download_notifier.clone();
     window.on_provider_track_selected(move |track_id| {
         let Some(track) = provider_tracks_for_play
@@ -539,12 +560,26 @@ fn run_ui(
             }
             return;
         }
+        if let Err(error) = app
+            .borrow()
+            .mark_provider_downloads_started(std::slice::from_ref(&track))
+        {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    format!("Could not start persisted download: {error:?}").into(),
+                );
+            }
+            return;
+        }
         let manager = app.borrow().providers().clone();
         let (sender, receiver) = mpsc::channel();
         let cache_directory = provider_cache_for_play.clone();
         let worker_track = track.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         *active_download_for_play.borrow_mut() = Some(Arc::clone(&cancel));
+        active_items_for_play
+            .borrow_mut()
+            .insert(track.id.0.clone(), Arc::clone(&cancel));
         if let Err(error) = notifier_for_play.start(&track.title, Arc::clone(&cancel)) {
             eprintln!("Audify: could not start download foreground service: {error}");
         }
@@ -589,6 +624,17 @@ fn run_ui(
     let provider_tracks_for_batch = Rc::clone(&provider_tracks);
     let provider_cache_for_batch = provider_cache_directory.clone();
     let active_download_for_batch = Rc::clone(&active_download_cancel);
+    let active_items_for_batch = Rc::clone(&active_download_items);
+    let active_items_for_cancel = Rc::clone(&active_download_items);
+    window.on_cancel_provider_download_track(move |track_id| {
+        let cancelled = active_items_for_cancel
+            .borrow_mut()
+            .remove(track_id.as_str());
+        if let Some(cancelled) = cancelled {
+            cancelled.store(true, Ordering::Release);
+        }
+    });
+
     let notifier_for_batch = download_notifier.clone();
     window.on_download_all_provider_tracks(move || {
         if active_download_for_batch.borrow().is_some() {
@@ -629,21 +675,44 @@ fn run_ui(
             }
             return;
         }
+        if let Err(error) = app.borrow().mark_provider_downloads_started(&accepted) {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    format!("Could not start persisted download jobs: {error:?}").into(),
+                );
+            }
+            return;
+        }
         let manager = app.borrow().providers().clone();
         let (sender, receiver) = mpsc::channel();
         let cache_directory = provider_cache_for_batch.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         *active_download_for_batch.borrow_mut() = Some(Arc::clone(&cancel));
+        let mut item_tokens = active_items_for_batch.borrow_mut();
+        item_tokens.clear();
         let requests = accepted
             .into_iter()
-            .map(|track| (track, Arc::clone(&cancel)))
+            .map(|track| {
+                let token = Arc::new(AtomicBool::new(false));
+                item_tokens.insert(track.id.0.clone(), Arc::clone(&token));
+                (track, token)
+            })
             .collect::<Vec<_>>();
+        drop(item_tokens);
         let count = requests.len();
         let notification_title = format!("Downloading {count} tracks");
         if let Err(error) = notifier_for_batch.start(&notification_title, Arc::clone(&cancel)) {
             eprintln!("Audify: could not start batch download foreground service: {error}");
         }
         let worker_cancel = Arc::clone(&cancel);
+        let worker_finished = Arc::new(AtomicBool::new(false));
+        let watcher_finished = Arc::clone(&worker_finished);
+        let watcher_tokens = active_items_for_batch
+            .borrow()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        watch_batch_cancellation(Arc::clone(&cancel), watcher_tokens, watcher_finished);
         std::thread::spawn(move || {
             let progress_sender = sender.clone();
             let result = manager
@@ -658,6 +727,7 @@ fn run_ui(
                     },
                 )
                 .map_err(|error| format!("Could not run provider download queue: {error:?}"));
+            worker_finished.store(true, Ordering::Release);
             let _ = sender.send(ProviderDownloadMessage::BatchFinished(result));
         });
         if let Some(window) = weak.upgrade() {
@@ -1536,11 +1606,18 @@ fn run_ui(
                 let manager = runtime.borrow().providers().clone();
                 let cancel = Arc::new(AtomicBool::new(false));
                 *active_download_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+                let mut item_tokens = active_download_items.borrow_mut();
+                item_tokens.clear();
                 let requests = pending
                     .iter()
                     .cloned()
-                    .map(|track| (track, Arc::clone(&cancel)))
+                    .map(|track| {
+                        let token = Arc::new(AtomicBool::new(false));
+                        item_tokens.insert(track.id.0.clone(), Arc::clone(&token));
+                        (track, token)
+                    })
                     .collect::<Vec<_>>();
+                drop(item_tokens);
                 let count = requests.len();
                 let title = format!("Resuming {count} downloads");
                 if let Err(error) = download_notifier.start(&title, Arc::clone(&cancel)) {
@@ -1549,6 +1626,17 @@ fn run_ui(
                 let (sender, receiver) = mpsc::channel();
                 let cache_directory = provider_cache_directory.clone();
                 let worker_cancel = Arc::clone(&cancel);
+                let worker_finished = Arc::new(AtomicBool::new(false));
+                let watcher_tokens = active_download_items
+                    .borrow()
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                watch_batch_cancellation(
+                    Arc::clone(&cancel),
+                    watcher_tokens,
+                    Arc::clone(&worker_finished),
+                );
                 std::thread::spawn(move || {
                     let progress_sender = sender.clone();
                     let result =
@@ -1565,6 +1653,7 @@ fn run_ui(
                                 },
                             )
                             .map_err(|error| format!("Could not resume provider queue: {error:?}"));
+                    worker_finished.store(true, Ordering::Release);
                     let _ = sender.send(ProviderDownloadMessage::BatchFinished(result));
                 });
                 window.set_download_active(true);
@@ -2525,6 +2614,27 @@ mod tests {
             "Downloaded 2.0 KB"
         );
         assert!(super::format_download_progress(2048, Some(1024)).ends_with("(100%)"));
+    }
+
+    #[test]
+    fn batch_cancellation_fans_out_to_each_active_track_token() {
+        let batch_cancel = Arc::new(AtomicBool::new(false));
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        watch_batch_cancellation(
+            Arc::clone(&batch_cancel),
+            vec![Arc::clone(&first), Arc::clone(&second)],
+            Arc::clone(&finished),
+        );
+        batch_cancel.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while !first.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(first.load(Ordering::Acquire));
+        assert!(second.load(Ordering::Acquire));
+        finished.store(true, Ordering::Release);
     }
 
     use super::*;

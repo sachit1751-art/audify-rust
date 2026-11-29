@@ -370,6 +370,7 @@ export component MainWindow inherits Window {
     callback search-youtube(string);
     callback provider-track-selected(string);
     callback download-all-provider-tracks();
+    callback cancel-provider-download-track(string);
     callback provider-stream-selected(string);
     callback scan-library-clicked();
     callback previous-clicked();
@@ -890,6 +891,7 @@ export component MainWindow inherits Window {
                             }
                             Button { text: "Stream"; clicked => { root.provider-stream-selected(remote-track.id); } }
                             Button { text: "Download"; clicked => { root.provider-track-selected(remote-track.id); } }
+                            if root.download-active : Button { text: "Cancel"; clicked => { root.cancel-provider-download-track(remote-track.id); } }
                         }
                     }
                     if root.provider-search-results.length > 0 : Text {
