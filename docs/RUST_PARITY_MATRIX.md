@@ -1,0 +1,109 @@
+# Rust Rewrite — Feature-Parity Matrix
+
+This document is the release checklist for the Rust-only rewrite in this repository. The legacy Kotlin/Compose implementation is the behavioural and visual reference; it must remain unchanged until parity is proven.
+
+## Release policy
+
+**No APK, AAB, installer, release asset, or app-store package may be built or published until every applicable item below is implemented in Rust and validated.** A successful Rust compile or a development APK from an earlier checkpoint does not establish feature parity.
+
+The Rust package must not depend on the legacy Kotlin/Compose application implementation. Platform glue may use Android system APIs only where necessary, but app behaviour and product logic must be Rust-owned. Any unavoidable platform shim must be narrow, documented, and covered by tests.
+
+## Repository inventory (2026-11-29)
+
+| Area | Legacy source inventory | Rust inventory | Status |
+|---|---:|---:|---|
+| Android app module | 4 Kotlin/Java files under `app/src/main/java` | Rust app crate | Partial |
+| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 14 Rust source files across 7 crates | Incomplete |
+| Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
+| Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
+| Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
+| Rust tests | — | 61 unit tests across current crates | Partial coverage only |
+
+Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
+
+## UI and navigation
+
+Reference roots:
+
+- `core/app/src/main/java/com/music/audify/ui/`
+- `sharedUi/src/jvmSharedMain/kotlin/com/music/audify/ui/`
+- `platforms/tv/src/main/java/com/music/audify/ui/tv/`
+- `platforms/wearos/src/main/java/com/music/audify/wear/ui/`
+
+| Feature group | Legacy reference | Rust status |
+|---|---|---|
+| Home, editorial shelves, mixes, recent/history, discovery | `sharedUi/.../ui/screens/` | Partial; basic recent list only |
+| Explore, search, paging, source discovery | `sharedUi/.../ui/screens/` and core search/source packages | Partial; local search only |
+| Library, albums, artists, playlists, folders, sorting, pinning | `sharedUi/.../ui/screens/`, `core/.../ui/screens/` | Partial; basic local track list only |
+| Full player, mini-player, landscape player, queue editing | `sharedUi/.../ui/player/` | Partial; basic transport controls and queue listing |
+| Synchronized lyrics, provider selection, offset/speed, share, translation and presentation | `sharedUi/.../ui/player/`, `core/.../data/lyrics/` | Partial; timeline model and basic text view |
+| Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
+| Settings categories, settings search, controls and dialogs | `core/.../ui/screens/SettingsSheet.kt` | Not migrated |
+| Account, scrobbling, profile, Discord, Spotify auth | `core/.../ui/screens/` and `core/.../auth/` | Not migrated |
+| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Not migrated |
+| Listen Together rooms, invites, members and host controls | `core/.../ui/screens/ListenTogether*` | Route/model only; no functional UI or service |
+| Onboarding, permissions, update and feedback flows | `core/.../ui/` and `core/.../data/` | Not migrated |
+| Design system, themes, typography, artwork, motion, accessibility, localization | `sharedUi/.../ui/components/`, `theme/`, `graphics/`, `motion/` | Not migrated |
+| TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Not migrated |
+| Watch onboarding, now playing, catalogue and settings | `platforms/wearos/.../wear/ui/` | Not migrated |
+
+The current Slint UI in `crates/audify-app/ui/main.slint` exposes only Home, Explore, Library, Search, Now Playing, Queue and Lyrics surfaces. Its Rust callback wiring in `crates/audify-app/src/lib.rs` covers a small subset of the original app's interactions. Route labels in Rust are not evidence that the corresponding screen exists.
+
+## Playback and audio
+
+Reference roots: `core/app/src/main/java/com/music/audify/playback/` and `core/app/src/main/java/com/music/audify/download/`.
+
+| Feature | Rust status |
+|---|---|
+| Local file decode and basic playback state | Partial implementation |
+| Queue identity, shuffle, repeat and basic transport | Core implementation; needs parity validation |
+| Background playback service and process recreation | Not migrated |
+| Android MediaSession, notification controls and lock-screen metadata | Not migrated |
+| Audio focus, noisy-route handling, Bluetooth and output device selection | Not migrated |
+| Crossfade, gapless, replay gain, DSP/equalizer and spatial processing | Not migrated or not parity-verified |
+| USB/bit-perfect/exclusive output and DAC capability negotiation | Not migrated |
+| Playback speed, seek, skip segments and advanced queue editing | Not parity-verified |
+| Podcasts and long-form playback | Not migrated |
+
+## Providers, accounts and data
+
+Reference roots: `core/app/src/main/java/com/music/audify/data/`, `auth/`, `sources/`, `scrobbling/`, `smb/`, `webdav/`, and `download/`.
+
+| Feature group | Rust status |
+|---|---|
+| Local MediaStore indexing and content URI access | Basic implementation; needs lifecycle and permission validation |
+| SQLite library, favourites, history, playlists, settings and legacy import | Partial implementation; basic migration tests exist |
+| YouTube/Innertube, JioSaavn and other music providers | Not migrated; Subsonic adapter is only a partial provider implementation |
+| Add-on/module sources, formats, runtime execution and source management | Not migrated |
+| Spotify/YouTube Music authentication and encrypted account sessions | Not migrated |
+| Lyrics sources, embedded lyrics, matching and caching | Not migrated beyond timeline model |
+| Downloads, offline HLS/DASH, tagging, verification and storage budgets | Not migrated |
+| SMB, WebDAV, remote libraries and sync | Not migrated |
+| Last.fm/ListenBrainz scrobbling and Discord presence | Not migrated |
+| Artwork, Canvas, metadata, credits and caches | Not migrated |
+| Backups, listening statistics, smart discovery and recommendations | Not migrated |
+| OTA update checks, verification and installation handoff | Not migrated |
+
+## Device and companion integrations
+
+| Integration | Legacy reference | Rust status |
+|---|---|---|
+| Android Auto media browser/session | `core/app/src/androidTest/.../AndroidAutoMediaLibraryTest.kt` and manifest/service declarations | Not migrated |
+| Cast | `core/app/src/main/java/com/music/audify/cast/` | Not migrated |
+| Home-screen widgets | `core/app/src/main/java/com/music/audify/widget/` | Not migrated |
+| Quick Settings tiles | Legacy manifest and tile service declarations | Not migrated |
+| Wear OS companion protocol and watch playback | `platforms/wearos/` and `platforms/tv/.../wear/` | Not migrated |
+| Android TV app and remote-control flows | `platforms/tv/` | Not migrated |
+| Listen Together network protocol and room lifecycle | `core/.../data/listentogether/` | Not migrated |
+
+## Definition of done
+
+An item moves to **implemented** only when all of these are true:
+
+1. Rust owns the feature's state, business logic and user-visible behaviour; the old Kotlin implementation is not called as a hidden fallback.
+2. All original user paths, edge cases, settings, errors, loading/empty states and accessibility/localization behaviour are represented.
+3. Automated tests cover core logic, persistence and failure cases; platform-specific behaviour has Android integration tests.
+4. UI parity is reviewed against the original screen at phone, tablet/landscape, TV or watch form factors where applicable.
+5. The migration is recorded here with exact Rust source/test paths and evidence. A route enum, label, placeholder or compile success is insufficient.
+
+Do not remove legacy source until the relevant feature group passes this definition of done. Do not start packaging while any applicable row remains partial or not migrated.
