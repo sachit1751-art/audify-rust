@@ -27,7 +27,7 @@ pub use jiosaavn::JioSaavnProvider;
 pub use lrc_red::LrcRedProvider;
 pub use lrclib::LrcLibProvider;
 pub use subsonic::{SubsonicConfig, SubsonicProvider};
-pub use youtube::YouTubeMusicProvider;
+pub use youtube::{YouTubeAuth, YouTubeMusicProvider};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderInfo {
@@ -62,6 +62,12 @@ impl ProviderManager {
         let mut manager = Self::with_jiosaavn();
         manager.register(Arc::new(YouTubeMusicProvider::new()));
         manager
+    }
+
+    pub fn with_youtube_auth_and_jiosaavn(auth: YouTubeAuth) -> Result<Self, ProviderError> {
+        let mut manager = Self::with_jiosaavn();
+        manager.register(Arc::new(YouTubeMusicProvider::with_auth(auth)?));
+        Ok(manager)
     }
 
     pub fn register(&mut self, provider: Arc<dyn MusicProvider>) {
@@ -335,5 +341,22 @@ mod tests {
             Err(ProviderError::Unavailable)
         ));
         assert!(track.id.0.starts_with("missing:"));
+    }
+
+    #[test]
+    fn authenticated_youtube_manager_registers_provider_without_exposing_cookie() {
+        let manager = ProviderManager::with_youtube_auth_and_jiosaavn(YouTubeAuth::new(
+            "SAPISID=do-not-display-this-secret",
+        ))
+        .unwrap();
+        let providers = manager.providers();
+        assert!(
+            providers
+                .iter()
+                .any(|provider| provider.id == "youtube" && provider.configured)
+        );
+        assert!(providers.iter().any(|provider| provider.id == "jiosaavn"));
+        let rendered = format!("{providers:?}");
+        assert!(!rendered.contains("do-not-display-this-secret"));
     }
 }

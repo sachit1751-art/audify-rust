@@ -12,6 +12,8 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use serde_json::{Value, json};
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -21,12 +23,36 @@ const USER_AGENT_VALUE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleW
 
 type YouTubeHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// Anonymous YouTube Music catalogue and direct-format stream adapter.
-///
-/// This intentionally does not pretend to support authenticated account actions,
-/// decipher signatureCipher, or PoToken-gated player responses yet.
+/// YouTube Music catalogue and player adapter. Authentication is injected by
+/// the platform login bridge and held in memory only; cookie values are never
+/// persisted or included in provider diagnostics.
 pub struct YouTubeMusicProvider {
     client: YouTubeHttpClient,
+    auth: RwLock<Option<YouTubeAuth>>,
+}
+
+/// Session material supplied by a platform-owned Google sign-in surface.
+/// The caller is responsible for obtaining the cookie with user consent.
+#[derive(Clone)]
+pub struct YouTubeAuth {
+    pub cookie: String,
+    pub auth_user: String,
+    pub page_id: Option<String>,
+    pub visitor_data: Option<String>,
+}
+
+impl YouTubeAuth {
+    /// Creates a session from the cookie string supplied by the platform's
+    /// authenticated YouTube Music WebView. The live shell replaces account
+    /// index `0` with its actual `SESSION_INDEX` before provider requests.
+    pub fn new(cookie: impl Into<String>) -> Self {
+        Self {
+            cookie: cookie.into(),
+            auth_user: "0".into(),
+            page_id: None,
+            visitor_data: None,
+        }
+    }
 }
 
 impl Default for YouTubeMusicProvider {
@@ -44,7 +70,92 @@ impl YouTubeMusicProvider {
             .build();
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector),
+            auth: RwLock::new(None),
         }
+    }
+
+    pub fn with_auth(auth: YouTubeAuth) -> Result<Self, ProviderError> {
+        validate_auth(&auth)?;
+        let provider = Self::new();
+        *provider
+            .auth
+            .write()
+            .map_err(|_| ProviderError::Unavailable)? = Some(auth);
+        Ok(provider)
+    }
+
+    async fn ensure_session_context(&self) -> Result<(), ProviderError> {
+        let current = self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .clone()
+            .ok_or(ProviderError::AuthenticationRequired)?;
+        if current.visitor_data.is_some() {
+            return Ok(());
+        }
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri("https://music.youtube.com/")
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .header("Cookie", &current.cookie);
+        if let Some(sapisid) = sapisid_from_cookie(&current.cookie) {
+            builder = builder.header(
+                "Authorization",
+                sapisid_hash(&sapisid, "https://music.youtube.com"),
+            );
+        }
+        let request = builder
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(
+                if matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) {
+                    ProviderError::AuthenticationRequired
+                } else {
+                    ProviderError::HttpStatus(response.status().as_u16())
+                },
+            );
+        }
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?
+            .to_bytes();
+        if body.len() > 5 * 1024 * 1024 {
+            return Err(ProviderError::InvalidResponse(
+                "YouTube session shell exceeds 5 MiB".into(),
+            ));
+        }
+        let html = std::str::from_utf8(&body)
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        if extract_config_value(html, "LOGGED_IN").as_deref() != Some("true") {
+            return Err(ProviderError::AuthenticationRequired);
+        }
+        let visitor_data = extract_config_value(html, "VISITOR_DATA")
+            .filter(|value| !value.is_empty())
+            .ok_or(ProviderError::Unavailable)?;
+        let mut updated = current;
+        updated.visitor_data = Some(visitor_data);
+        if let Some(index) = extract_config_value(html, "SESSION_INDEX")
+            && index.len() <= 2
+            && index.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            updated.auth_user = index;
+        }
+        updated.page_id =
+            extract_config_value(html, "DELEGATED_SESSION_ID").filter(|value| !value.is_empty());
+        *self.auth.write().map_err(|_| ProviderError::Unavailable)? = Some(updated);
+        Ok(())
     }
 
     fn context() -> Value {
@@ -71,6 +182,14 @@ impl YouTubeMusicProvider {
         let mut body = body;
         body["context"]["client"]["clientName"] = json!(client_name);
         body["context"]["client"]["clientVersion"] = json!(client_version);
+        let auth = self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .clone();
+        if let Some(visitor_data) = auth.as_ref().and_then(|auth| auth.visitor_data.as_deref()) {
+            body["context"]["client"]["visitorData"] = json!(visitor_data);
+        }
         let user_agent = match client_name {
             "ANDROID_MUSIC" => format!(
                 "com.google.android.apps.youtube.music/{client_version} (Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002) gzip"
@@ -97,10 +216,32 @@ impl YouTubeMusicProvider {
             .header("X-YouTube-Client-Name", client_id)
             .header("X-YouTube-Client-Version", client_version);
         if client_name == "WEB_REMIX" || client_name == "WEB" {
+            let origin = if client_name == "WEB" {
+                "https://www.youtube.com"
+            } else {
+                "https://music.youtube.com"
+            };
             builder = builder
-                .header("Origin", "https://music.youtube.com")
-                .header("Referer", "https://music.youtube.com/")
-                .header("X-Origin", "https://music.youtube.com");
+                .header("Origin", origin)
+                .header("Referer", format!("{origin}/"))
+                .header("X-Origin", origin);
+        }
+        if let Some(auth) = &auth {
+            let origin = if client_name == "WEB" {
+                "https://www.youtube.com"
+            } else {
+                "https://music.youtube.com"
+            };
+            if let Some(sapisid) = sapisid_from_cookie(&auth.cookie) {
+                builder = builder.header("Authorization", sapisid_hash(&sapisid, origin));
+            }
+            builder = builder
+                .header("Cookie", &auth.cookie)
+                .header("X-Goog-AuthUser", &auth.auth_user)
+                .header("X-Origin", origin);
+            if let Some(page_id) = auth.page_id.as_deref() {
+                builder = builder.header("X-Goog-PageId", page_id);
+            }
         }
         let request = builder
             .body(Full::new(Bytes::from(body.to_string())))
@@ -138,6 +279,14 @@ impl YouTubeMusicProvider {
     /// Retrieves the unsynchronized lyrics text exposed by the video's YouTube
     /// Music Lyrics tab. Timed captions are handled separately by transcript APIs.
     pub async fn lyrics(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
+        if self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .is_some()
+        {
+            self.ensure_session_context().await?;
+        }
         if video_id.len() != 11
             || !video_id
                 .bytes()
@@ -164,6 +313,14 @@ impl YouTubeMusicProvider {
     /// Retrieves timed captions from YouTube's transcript endpoint. This is
     /// a last-resort lyrics source; captions may contain speech or music cues.
     pub async fn transcript_lyrics(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
+        if self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .is_some()
+        {
+            self.ensure_session_context().await?;
+        }
         if video_id.len() != 11
             || !video_id
                 .bytes()
@@ -220,6 +377,14 @@ impl MusicProvider for YouTubeMusicProvider {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError> {
+        if self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .is_some()
+        {
+            self.ensure_session_context().await?;
+        }
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -233,6 +398,14 @@ impl MusicProvider for YouTubeMusicProvider {
     }
 
     async fn resolve_stream(&self, track: &Track) -> Result<Vec<StreamVariant>, ProviderError> {
+        if self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .is_some()
+        {
+            self.ensure_session_context().await?;
+        }
         let video_id = track
             .id
             .0
@@ -554,6 +727,143 @@ fn parse_transcript_cues(response: &Value) -> Vec<LyricLine> {
     lines
 }
 
+fn validate_auth(auth: &YouTubeAuth) -> Result<(), ProviderError> {
+    let cookie = auth.cookie.trim();
+    if cookie.is_empty()
+        || cookie.len() > 32 * 1024
+        || cookie.contains(['\r', '\n'])
+        || auth.auth_user.is_empty()
+        || !auth.auth_user.bytes().all(|byte| byte.is_ascii_digit())
+        || auth.auth_user.len() > 2
+        || auth
+            .page_id
+            .as_ref()
+            .is_some_and(|value| value.len() > 256 || value.contains(['\r', '\n']))
+        || auth
+            .visitor_data
+            .as_ref()
+            .is_some_and(|value| value.len() > 512 || value.contains(['\r', '\n']))
+    {
+        return Err(ProviderError::InvalidResponse(
+            "invalid YouTube session configuration".into(),
+        ));
+    }
+    if sapisid_from_cookie(cookie).is_none() {
+        return Err(ProviderError::AuthenticationRequired);
+    }
+    Ok(())
+}
+
+fn extract_config_value(html: &str, key: &str) -> Option<String> {
+    let marker = format!("\"{key}\"");
+    let after_key = html.get(html.find(&marker)? + marker.len()..)?;
+    let after_colon = after_key.get(after_key.find(':')? + 1..)?.trim_start();
+    if let Some(quoted) = after_colon.strip_prefix('"') {
+        let mut value = String::new();
+        let mut escaped = false;
+        for character in quoted.chars() {
+            if escaped {
+                value.push(character);
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                return Some(value);
+            } else {
+                value.push(character);
+            }
+        }
+        None
+    } else {
+        let value = after_colon.split([',', '}', '\n', '\r']).next()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+}
+
+fn sapisid_from_cookie(cookie: &str) -> Option<String> {
+    ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"]
+        .into_iter()
+        .find_map(|wanted| {
+            cookie.split(';').find_map(|entry| {
+                let (name, value) = entry.trim().split_once('=')?;
+                (name.trim() == wanted && !value.trim().is_empty()).then(|| value.trim().to_owned())
+            })
+        })
+}
+
+fn sapisid_hash(sapisid: &str, origin: &str) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let digest = sha1(format!("{timestamp} {sapisid} {origin}").as_bytes());
+    let encoded = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("SAPISIDHASH {timestamp}_{encoded}")
+}
+
+// Small, dependency-free SHA-1 implementation for Google's SAPISIDHASH header.
+// This is not used for passwords, signatures or general-purpose cryptography.
+fn sha1(input: &[u8]) -> [u8; 20] {
+    let mut message = input.to_vec();
+    let bit_len = (message.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h = [
+        0x67452301_u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
+    for block in message.as_chunks::<64>().0 {
+        let mut words = [0_u32; 80];
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_be_bytes(*chunk);
+        }
+        for index in 16..80 {
+            words[index] =
+                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
+                    .rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (index, word) in words.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut digest = [0_u8; 20];
+    for (index, value) in h.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    digest
+}
+
 fn runs_text(value: &Value) -> String {
     value
         .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
@@ -707,5 +1017,79 @@ mod tests {
         assert_eq!(lines[0].text, "Hello");
         assert_eq!(lines[1].start_ms, 2_500);
         assert_eq!(lines[1].text, "world");
+    }
+
+    #[test]
+    fn sapisid_hash_matches_sha1_vector_and_extracts_preferred_cookie() {
+        let digest = sha1(b"abc");
+        assert_eq!(
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            sapisid_from_cookie("SID=sid; __Secure-3PAPISID=third; SAPISID=first").as_deref(),
+            Some("first")
+        );
+        let header = sapisid_hash("secret", "https://music.youtube.com");
+        let (_, signature) = header.split_once('_').unwrap();
+        assert!(header.starts_with("SAPISIDHASH "));
+        assert_eq!(signature.len(), 40);
+        assert!(signature.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn authenticated_session_requires_valid_sapisid_and_rejects_header_injection() {
+        let valid = YouTubeAuth {
+            cookie: "SAPISID=secret; SID=session".into(),
+            auth_user: "2".into(),
+            page_id: Some("brand-channel".into()),
+            visitor_data: Some("CgValidVisitorData".into()),
+        };
+        assert!(validate_auth(&valid).is_ok());
+        let no_sapisid = YouTubeAuth {
+            cookie: "SID=session".into(),
+            ..valid.clone()
+        };
+        assert_eq!(
+            validate_auth(&no_sapisid),
+            Err(ProviderError::AuthenticationRequired)
+        );
+        let injected = YouTubeAuth {
+            cookie: "SAPISID=secret\r\nX-Evil: yes".into(),
+            ..valid
+        };
+        assert!(matches!(
+            validate_auth(&injected),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn extracts_signed_in_session_scope_without_evaluating_page_scripts() {
+        let shell = r#"<script>ytcfg.set({"LOGGED_IN":true,"SESSION_INDEX":"4","VISITOR_DATA":"CgVisitorDataEncoded","DELEGATED_SESSION_ID":"brand-page"});</script>"#;
+        assert_eq!(
+            extract_config_value(shell, "LOGGED_IN").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            extract_config_value(shell, "SESSION_INDEX").as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            extract_config_value(shell, "VISITOR_DATA").as_deref(),
+            Some("CgVisitorDataEncoded")
+        );
+        assert_eq!(
+            extract_config_value(shell, "DELEGATED_SESSION_ID").as_deref(),
+            Some("brand-page")
+        );
+        assert_eq!(
+            extract_config_value("{\"LOGGED_IN\":false}", "LOGGED_IN").as_deref(),
+            Some("false")
+        );
+        assert_eq!(extract_config_value("{}", "VISITOR_DATA"), None);
     }
 }

@@ -11,7 +11,7 @@ use audify_core::{
     SmartPlaylistEngine, SmartPlaylistListening, StreamVariant, Track, TrackId,
 };
 use audify_playback::{PlaybackSession, RepeatMode};
-use audify_providers::{ProviderInfo, ProviderManager};
+use audify_providers::{ProviderInfo, ProviderManager, YouTubeAuth, YouTubeMusicProvider};
 use audify_storage::{
     AudifyDatabase, CachedLyrics, DownloadRecord, HistoryRecord, PersistedPlaybackState, Playlist,
     SearchHistoryRecord, StorageError,
@@ -140,6 +140,20 @@ impl AppRuntime {
     }
     pub fn register_provider(&mut self, provider: Arc<dyn MusicProvider>) {
         self.providers.register(provider);
+    }
+
+    /// Replaces the anonymous YouTube adapter with one bound to a platform-owned
+    /// signed-in session. Session cookies remain in memory and are not persisted.
+    pub fn configure_youtube_session(&mut self, auth: YouTubeAuth) -> RuntimeResult<()> {
+        let provider = YouTubeMusicProvider::with_auth(auth)?;
+        self.providers.register(Arc::new(provider));
+        Ok(())
+    }
+
+    /// Drops signed-in session material and returns YouTube to anonymous access.
+    pub fn clear_youtube_session(&mut self) {
+        self.providers
+            .register(Arc::new(YouTubeMusicProvider::new()));
     }
 
     pub async fn search_provider(
@@ -721,7 +735,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audify_providers::{SubsonicConfig, SubsonicProvider};
+    use audify_providers::{SubsonicConfig, SubsonicProvider, YouTubeAuth};
     use audify_storage::TrackProviderMetadata;
     use std::time::Duration;
 
@@ -740,6 +754,33 @@ mod tests {
         let database = AudifyDatabase::in_memory().unwrap();
         database.save_track(&track("local:one")).unwrap();
         AppRuntime::new(database).unwrap()
+    }
+
+    #[test]
+    fn youtube_session_can_be_injected_and_cleared_without_persisting_cookie_material() {
+        let mut app = runtime();
+        app.configure_youtube_session(YouTubeAuth {
+            cookie: "SAPISID=ephemeral-session-secret".into(),
+            auth_user: "0".into(),
+            page_id: None,
+            visitor_data: None,
+        })
+        .unwrap();
+        assert!(
+            app.providers()
+                .providers()
+                .iter()
+                .any(|provider| provider.id == "youtube")
+        );
+        assert_eq!(app.database().get_setting("youtube_cookie").unwrap(), None);
+        app.clear_youtube_session();
+        assert!(
+            app.providers()
+                .providers()
+                .iter()
+                .any(|provider| provider.id == "youtube")
+        );
+        assert_eq!(app.database().get_setting("youtube_cookie").unwrap(), None);
     }
 
     #[test]
