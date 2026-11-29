@@ -50,28 +50,58 @@ impl YouTubeMusicProvider {
         json!({"client": {
             "clientName": "WEB_REMIX",
             "clientVersion": CLIENT_VERSION,
-            "hl": "en",
-            "gl": "IN"
+            "hl": "en"
         }, "user": {"lockedSafetyMode": false}, "request": {"useSsl": true}})
     }
 
     async fn post(&self, endpoint: &str, body: Value) -> Result<Value, ProviderError> {
+        self.post_with_client(endpoint, body, "WEB_REMIX", CLIENT_VERSION, CLIENT_NAME)
+            .await
+    }
+
+    async fn post_with_client(
+        &self,
+        endpoint: &str,
+        body: Value,
+        client_name: &str,
+        client_version: &str,
+        client_id: &str,
+    ) -> Result<Value, ProviderError> {
+        let mut body = body;
+        body["context"]["client"]["clientName"] = json!(client_name);
+        body["context"]["client"]["clientVersion"] = json!(client_version);
+        let user_agent = match client_name {
+            "ANDROID_MUSIC" => format!(
+                "com.google.android.apps.youtube.music/{client_version} (Linux; U; Android 15; en_US; Pixel 9 Pro; Build/AP4A.250205.002) gzip"
+            ),
+            "IOS" => format!(
+                "com.google.ios.youtube/{client_version} (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            ),
+            _ => USER_AGENT_VALUE.to_owned(),
+        };
+        if client_name == "ANDROID_MUSIC" || client_name == "IOS" {
+            body["context"]["client"]["userAgent"] = json!(user_agent);
+        }
         let mut url = Url::parse(&format!("{API_BASE}/{endpoint}"))
             .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
         url.query_pairs_mut()
             .append_pair("prettyPrint", "false")
             .append_pair("hl", "en");
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::POST)
             .uri(url.as_str())
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
-            .header(USER_AGENT, USER_AGENT_VALUE)
-            .header("Origin", "https://music.youtube.com")
-            .header("Referer", "https://music.youtube.com/")
-            .header("X-Origin", "https://music.youtube.com")
-            .header("X-YouTube-Client-Name", CLIENT_NAME)
-            .header("X-YouTube-Client-Version", CLIENT_VERSION)
+            .header(USER_AGENT, user_agent)
+            .header("X-YouTube-Client-Name", client_id)
+            .header("X-YouTube-Client-Version", client_version);
+        if client_name == "WEB_REMIX" || client_name == "WEB" {
+            builder = builder
+                .header("Origin", "https://music.youtube.com")
+                .header("Referer", "https://music.youtube.com/")
+                .header("X-Origin", "https://music.youtube.com");
+        }
+        let request = builder
             .body(Full::new(Bytes::from(body.to_string())))
             .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
         let response = self
@@ -99,8 +129,9 @@ impl YouTubeMusicProvider {
                 "YouTube response exceeds 16 MiB".into(),
             ));
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        Ok(value)
     }
 }
 
@@ -138,80 +169,49 @@ impl MusicProvider for YouTubeMusicProvider {
         if video_id.is_empty() || video_id.len() > 64 {
             return Err(ProviderError::Unavailable);
         }
-        let response = self
-            .post(
-                "player",
-                json!({
-                    "context": Self::context(),
-                    "videoId": video_id,
-                    "contentCheckOk": true,
-                    "racyCheckOk": true
-                }),
-            )
-            .await?;
-        let status = response
-            .pointer("/playabilityStatus/status")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if status == "LOGIN_REQUIRED" {
-            return Err(ProviderError::AuthenticationRequired);
-        }
-        if status != "OK" {
-            return Err(ProviderError::Unavailable);
-        }
-        let mut variants = Vec::new();
-        for format in response
-            .pointer("/streamingData/adaptiveFormats")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .chain(
-                response
-                    .pointer("/streamingData/formats")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            )
-        {
-            let mime = format
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .map(|value| value.split(';').next().unwrap_or(value));
-            if !mime.is_some_and(|value| value.starts_with("audio/")) {
-                continue;
-            }
-            let Some(url) = format.get("url").and_then(Value::as_str) else {
-                continue;
+        let clients = [
+            ("WEB_REMIX", CLIENT_VERSION, CLIENT_NAME),
+            ("ANDROID_MUSIC", "8.39.42", "21"),
+            ("IOS", "21.26.4", "5"),
+            ("WEB", "2.20260708.00.00", "1"),
+        ];
+        let mut last_error = ProviderError::Unavailable;
+        for (name, version, id) in clients {
+            let response = self
+                .post_with_client(
+                    "player",
+                    json!({
+                        "context": Self::context(),
+                        "videoId": video_id,
+                        "contentCheckOk": true,
+                        "racyCheckOk": true
+                    }),
+                    name,
+                    version,
+                    id,
+                )
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    if matches!(
+                        &error,
+                        ProviderError::RateLimited { .. } | ProviderError::Network(_)
+                    ) {
+                        return Err(error);
+                    }
+                    last_error = error;
+                    continue;
+                }
             };
-            let Ok(parsed) = Url::parse(url) else {
-                continue;
-            };
-            if parsed.scheme() != "https" {
-                continue;
+            match parse_player_audio_formats(&response) {
+                Ok(variants) if !variants.is_empty() => return Ok(variants),
+                Ok(_) => last_error = ProviderError::Unsupported,
+                Err(error @ ProviderError::AuthenticationRequired) => last_error = error,
+                Err(error) => last_error = error,
             }
-            let mime = mime.map(str::to_owned);
-            let bitrate = format
-                .get("bitrate")
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value / 1000).ok());
-            let expires_at_epoch_ms = parsed
-                .query_pairs()
-                .find(|(key, _)| key == "expire")
-                .and_then(|(_, value)| value.parse::<u64>().ok())
-                .map(|seconds| seconds.saturating_mul(1000));
-            variants.push(StreamVariant {
-                url: url.to_owned(),
-                mime_type: mime,
-                bitrate,
-                expires_at_epoch_ms,
-            });
         }
-        variants.sort_by_key(|variant| variant.bitrate.unwrap_or(0));
-        variants.dedup_by(|left, right| left.url == right.url);
-        if variants.is_empty() {
-            return Err(ProviderError::Unsupported);
-        }
-        Ok(variants)
+        Err(last_error)
     }
 }
 
@@ -288,6 +288,71 @@ fn parse_search_tracks(root: &Value) -> Result<Vec<Track>, ProviderError> {
         });
     }
     Ok(tracks)
+}
+
+fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, ProviderError> {
+    let status = response
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if status == "LOGIN_REQUIRED" {
+        return Err(ProviderError::AuthenticationRequired);
+    }
+    if status != "OK" {
+        return Err(ProviderError::Unavailable);
+    }
+    let mut variants = Vec::new();
+    for format in response
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(
+            response
+                .pointer("/streamingData/formats")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+    {
+        let mime = format
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(|value| value.split(';').next().unwrap_or(value));
+        if !mime.is_some_and(|value| value.starts_with("audio/")) {
+            continue;
+        }
+        let Some(url) = format.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(parsed) = Url::parse(url) else {
+            continue;
+        };
+        if parsed.scheme() != "https" {
+            continue;
+        }
+        let bitrate = format
+            .get("bitrate")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value / 1000).ok());
+        let expires_at_epoch_ms = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "expire")
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+            .map(|seconds| seconds.saturating_mul(1000));
+        variants.push(StreamVariant {
+            url: url.to_owned(),
+            mime_type: mime.map(str::to_owned),
+            bitrate,
+            expires_at_epoch_ms,
+        });
+    }
+    variants.sort_by_key(|variant| variant.bitrate.unwrap_or(0));
+    variants.dedup_by(|left, right| left.url == right.url);
+    if variants.is_empty() {
+        return Err(ProviderError::Unsupported);
+    }
+    Ok(variants)
 }
 
 fn collect_renderers<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
@@ -389,5 +454,32 @@ mod tests {
         let tracks = parse_search_tracks(&root).unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].duration_ms, Some(150_000));
+    }
+
+    #[test]
+    fn player_response_filters_video_formats_and_extracts_expiry_and_bitrate() {
+        let response = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"mimeType": "video/mp4; codecs=avc1", "url": "https://media.example/video", "bitrate": 900000},
+                    {"mimeType": "audio/webm; codecs=opus", "url": "https://media.example/audio?expire=1900000000", "bitrate": 160000}
+                ]
+            }
+        });
+        let variants = parse_player_audio_formats(&response).unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].mime_type.as_deref(), Some("audio/webm"));
+        assert_eq!(variants[0].bitrate, Some(160));
+        assert_eq!(variants[0].expires_at_epoch_ms, Some(1_900_000_000_000));
+    }
+
+    #[test]
+    fn player_response_classifies_login_required_separately() {
+        let response = json!({"playabilityStatus": {"status": "LOGIN_REQUIRED"}});
+        assert_eq!(
+            parse_player_audio_formats(&response),
+            Err(ProviderError::AuthenticationRequired)
+        );
     }
 }

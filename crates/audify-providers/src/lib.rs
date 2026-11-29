@@ -161,6 +161,10 @@ impl ProviderManager {
         let extension = match variant.mime_type.as_deref() {
             Some("audio/mpeg") => "mp3",
             Some("audio/aac") => "aac",
+            Some("audio/mp4a-latm") => "aac",
+            Some("audio/mp4") => "m4a",
+            Some("audio/webm") => "webm",
+            Some("audio/opus") => "opus",
             Some("audio/ogg") => "ogg",
             Some("audio/flac") => "flac",
             _ => "m4a",
