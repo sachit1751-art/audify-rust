@@ -1,6 +1,4 @@
-#[cfg(target_os = "android")]
-use audify_core::TrackId;
-use audify_core::{StreamVariant, Track};
+use audify_core::{StreamVariant, Track, TrackId};
 use audify_playback::{AudioEngine, PreparedAudio};
 use audify_runtime::AppRuntime;
 use audify_storage::{AudifyDatabase, Playlist};
@@ -95,6 +93,18 @@ fn playlist_tracks(library: &[Track], playlist: &Playlist) -> Vec<Track> {
         .collect()
 }
 
+fn format_tv_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,6 +146,24 @@ fn sync_tv(window: &TvWindow, app: &AppRuntime) {
                 })
                 .collect::<Vec<_>>(),
         )));
+        let downloads = state
+            .downloads
+            .iter()
+            .filter(|download| download.state == "completed")
+            .filter_map(|download| {
+                let track = state
+                    .library
+                    .iter()
+                    .find(|track| track.id == download.track_id)?;
+                Some(TvDownloadRow {
+                    id: download.track_id.0.clone().into(),
+                    title: track.title.clone().into(),
+                    artist: track.artist.clone().into(),
+                    size: format_tv_bytes(download.bytes_downloaded).into(),
+                })
+            })
+            .collect::<Vec<_>>();
+        window.set_download_items(ModelRc::new(VecModel::from(downloads)));
         window.set_artist_items(ModelRc::new(VecModel::from(collection_rows(
             &state.library,
             true,
@@ -257,6 +285,22 @@ fn run_tv(
                 }
                 Err(error) => window.set_status(error.into()),
             }
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_download_selected(move |track_id| {
+        let mut app = app.borrow_mut();
+        let result = app.play_downloaded_track(&TrackId(track_id.to_string()));
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(_) => window.set_status("Playing downloaded track".into()),
+                Err(error) => {
+                    window.set_status(format!("Offline playback failed: {error:?}").into())
+                }
+            }
+            sync_tv(&window, &app);
         }
     });
 
@@ -847,5 +891,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Second", "First"]
         );
+    }
+
+    #[test]
+    fn tv_download_size_format_uses_binary_units_and_handles_zero() {
+        assert_eq!(format_tv_bytes(0), "0 B");
+        assert_eq!(format_tv_bytes(1024), "1.0 KB");
+        assert_eq!(format_tv_bytes(1024 * 1024), "1.0 MB");
     }
 }

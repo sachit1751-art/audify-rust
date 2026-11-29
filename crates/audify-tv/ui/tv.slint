@@ -27,6 +27,13 @@ export struct TvPlaylistRow {
     count: string,
 }
 
+export struct TvDownloadRow {
+    id: string,
+    title: string,
+    artist: string,
+    size: string,
+}
+
 export component TvWindow inherits Window {
     title: "Audify TV";
     width: 1280px;
@@ -43,6 +50,7 @@ export component TvWindow inherits Window {
     in-out property <[TvPlaylistRow]> playlist-items: [];
     in-out property <[TvTrackRow]> favorite-items: [];
     in-out property <[TvTrackRow]> history-items: [];
+    in-out property <[TvDownloadRow]> download-items: [];
     in-out property <[TvTrackRow]> collection-track-items: [];
     in-out property <string> collection-title: "";
     in-out property <string> search-query: "";
@@ -63,6 +71,7 @@ export component TvWindow inherits Window {
     callback queue-item-removed(string);
     callback collection-selected(string, string, bool);
     callback playlist-selected(string);
+    callback download-selected(string);
     callback volume-adjusted(float);
     callback toggle-play();
     callback previous-clicked();
@@ -106,6 +115,7 @@ export component TvWindow inherits Window {
                     Button { text: "Favorites"; clicked => { root.section = "Favorites"; root.section-selected("Favorites"); } }
                     Button { text: "History"; clicked => { root.section = "History"; root.section-selected("History"); } }
                     Button { text: "Playlists"; clicked => { root.section = "Playlists"; root.section-selected("Playlists"); } }
+                    Button { text: "Downloads"; clicked => { root.section = "Downloads"; root.section-selected("Downloads"); } }
                     Button { text: "Queue"; clicked => { root.section = "Queue"; root.section-selected("Queue"); } }
                     Button { text: "Search"; clicked => { root.section = "Search"; root.section-selected("Search"); } }
                     Rectangle { height: 18px; }
@@ -252,6 +262,22 @@ export component TvWindow inherits Window {
                                 for playlist[index] in root.playlist-items : Button {
                                     text: playlist.title + "     ·     " + playlist.count;
                                     clicked => { root.playlist-selected(playlist.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Downloads" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Downloaded music"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Available offline on this TV"; color: #8c97a7; font-size: 16px; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for item[index] in root.download-items : Button {
+                                    text: item.title + "     ·     " + item.artist + "     ·     " + item.size;
+                                    clicked => { root.download-selected(item.id); }
                                 }
                             }
                         }
