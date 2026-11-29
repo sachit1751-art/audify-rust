@@ -1,6 +1,6 @@
 use audify_core::{
-    AppDestination, AppRoute, AppTab, LyricLine, SmartPlaylistDefinition, SmartPlaylistSort,
-    StreamVariant, Track, TrackId,
+    AppDestination, AppRoute, AppTab, LyricLine, SkipSegment, SmartPlaylistDefinition,
+    SmartPlaylistSort, StreamVariant, Track, TrackId, format_skip_timestamp, parse_skip_timestamp,
 };
 use audify_playback::{AudioEngine, PreparedAudio, RepeatMode};
 use audify_providers::{LrcLibProvider, LrcRedProvider, YouTubeMusicProvider};
@@ -644,6 +644,76 @@ fn run_ui(
         let _ = app.toggle_favorite(&TrackId(track_id.to_string()), now_ms());
         if let Some(window) = weak.upgrade() {
             sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_add_skip_segment(move |start, end| {
+        let result = (|| {
+            let start_ms = parse_skip_timestamp(start.as_str()).ok_or("Invalid start time")?;
+            let end_ms = parse_skip_timestamp(end.as_str()).ok_or("Invalid end time")?;
+            if end_ms <= start_ms {
+                return Err("End time must be after start time");
+            }
+            let app = app.borrow_mut();
+            let track = app
+                .view_state()
+                .map_err(|_| "Could not read current track")?
+                .current_track
+                .ok_or("No track is currently selected")?;
+            if track.duration_ms.is_some_and(|duration| end_ms > duration) {
+                return Err("End time exceeds track duration");
+            }
+            let mut segments = app
+                .skip_segments_for_track(&track.id)
+                .map_err(|_| "Could not load saved skip ranges")?;
+            if segments.len() >= audify_core::MAX_SKIP_SEGMENTS_PER_TRACK {
+                return Err("This track already has the maximum of 25 ranges");
+            }
+            segments.push(SkipSegment { start_ms, end_ms });
+            app.set_skip_segments_for_track(&track.id, &segments)
+                .map_err(|_| "Could not save skip ranges")?;
+            Ok(())
+        })();
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(()) => {
+                    window.set_skip_segment_start("".into());
+                    window.set_skip_segment_end("".into());
+                    window.set_scan_status(
+                        "Skip range saved. Automatic seeking is not enabled yet.".into(),
+                    );
+                }
+                Err(message) => window.set_scan_status(message.into()),
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_clear_skip_segments(move || {
+        let result = (|| {
+            let app = app.borrow();
+            let track = app
+                .view_state()
+                .map_err(|_| "Could not read current track")?
+                .current_track
+                .ok_or("No track is currently selected")?;
+            app.set_skip_segments_for_track(&track.id, &[])
+                .map_err(|_| "Could not clear skip ranges")
+        })();
+        if let Some(window) = weak.upgrade() {
+            window.set_scan_status(
+                if result.is_ok() {
+                    "Skip ranges cleared."
+                } else {
+                    "Could not clear skip ranges."
+                }
+                .into(),
+            );
+            sync_navigation(&window, &app.borrow());
         }
     });
 
@@ -1493,6 +1563,15 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         })
         .collect::<Vec<_>>();
     window.set_lyric_items(ModelRc::new(VecModel::from(lyric_rows)));
+    let skip_segment_rows = state
+        .current_skip_segments
+        .iter()
+        .map(|segment| SkipSegmentRow {
+            start: SharedString::from(format_skip_timestamp(segment.start_ms)),
+            end: SharedString::from(format_skip_timestamp(segment.end_ms)),
+        })
+        .collect::<Vec<_>>();
+    window.set_skip_segment_items(ModelRc::new(VecModel::from(skip_segment_rows)));
     window.set_shuffle_enabled(state.shuffle_enabled);
     window.set_repeat_mode_label(
         match state.repeat_mode {

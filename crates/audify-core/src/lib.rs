@@ -6,7 +6,12 @@ pub use library::{MusicLibrary, MusicProvider, ProviderError, StreamVariant};
 pub use lyrics::{LyricLine, LyricWord, LyricsTimeline};
 mod queue;
 pub use queue::PlaybackQueue;
+mod skip_segments;
 mod smart_playlist;
+pub use skip_segments::{
+    MAX_SKIP_SEGMENTS_PER_TRACK, SkipSegment, active_skip_segment, format_skip_timestamp,
+    normalize_skip_segments, parse_skip_timestamp,
+};
 pub use smart_playlist::{
     SmartPlaylistCandidate, SmartPlaylistDefinition, SmartPlaylistEngine, SmartPlaylistListening,
     SmartPlaylistSort,

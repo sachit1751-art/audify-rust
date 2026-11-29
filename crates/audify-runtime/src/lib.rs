@@ -7,8 +7,9 @@ use std::{
 
 use audify_core::{
     AppDestination, AppNavigator, AppRoute, AppTab, BackAction, LyricLine, LyricsTimeline,
-    MusicProvider, ProviderError, QueueEntry, SmartPlaylistCandidate, SmartPlaylistDefinition,
-    SmartPlaylistEngine, SmartPlaylistListening, StreamVariant, Track, TrackId,
+    MAX_SKIP_SEGMENTS_PER_TRACK, MusicProvider, ProviderError, QueueEntry, SkipSegment,
+    SmartPlaylistCandidate, SmartPlaylistDefinition, SmartPlaylistEngine, SmartPlaylistListening,
+    StreamVariant, Track, TrackId, normalize_skip_segments,
 };
 use audify_playback::{PlaybackSession, RepeatMode};
 use audify_providers::{ProviderInfo, ProviderManager, YouTubeAuth, YouTubeMusicProvider};
@@ -68,6 +69,7 @@ pub struct AppViewState {
     pub active_lyric_index: Option<usize>,
     pub lyrics_offset_ms: i64,
     pub lyrics_speed_percent: i16,
+    pub current_skip_segments: Vec<SkipSegment>,
     pub providers: Vec<ProviderInfo>,
 }
 
@@ -617,6 +619,82 @@ impl AppRuntime {
         Ok(self.database.get_setting(key)?)
     }
 
+    /// Returns normalized per-track skip ranges. Corrupt legacy settings fail closed.
+    pub fn skip_segments_for_track(&self, track_id: &TrackId) -> RuntimeResult<Vec<SkipSegment>> {
+        let Some(raw) = self.database.get_setting("rust_skip_segments_v1")? else {
+            return Ok(Vec::new());
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(Vec::new());
+        };
+        let Some(ranges) = value.get(&track_id.0).and_then(serde_json::Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let segments = ranges
+            .iter()
+            .filter_map(|range| {
+                let pair = range.as_array()?;
+                if pair.len() != 2 {
+                    return None;
+                }
+                Some(SkipSegment {
+                    start_ms: pair[0].as_u64()?,
+                    end_ms: pair[1].as_u64()?,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(normalize_skip_segments(&segments)
+            .into_iter()
+            .take(MAX_SKIP_SEGMENTS_PER_TRACK)
+            .collect())
+    }
+
+    /// Persists validated skip ranges in a versioned settings key, preserving other tracks.
+    pub fn set_skip_segments_for_track(
+        &self,
+        track_id: &TrackId,
+        segments: &[SkipSegment],
+    ) -> RuntimeResult<()> {
+        if segments.len() > MAX_SKIP_SEGMENTS_PER_TRACK
+            || segments.iter().any(|segment| !segment.is_valid())
+        {
+            return Err(StorageError::InvalidValue(
+                "skip ranges must be valid and contain at most 25 entries",
+            )
+            .into());
+        }
+        let mut value = self
+            .database
+            .get_setting("rust_skip_segments_v1")?
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        let normalized = normalize_skip_segments(segments);
+        if normalized.is_empty() {
+            value.remove(&track_id.0);
+        } else {
+            value.insert(
+                track_id.0.clone(),
+                serde_json::Value::Array(
+                    normalized
+                        .iter()
+                        .map(|range| {
+                            serde_json::Value::Array(vec![
+                                range.start_ms.into(),
+                                range.end_ms.into(),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        self.database.set_setting(
+            "rust_skip_segments_v1",
+            &serde_json::Value::Object(value).to_string(),
+        )?;
+        Ok(())
+    }
+
     pub fn set_lyrics(&mut self, lines: Vec<LyricLine>) {
         let offset = self.lyrics.offset_ms();
         let speed = self.lyrics.speed_percent();
@@ -829,6 +907,10 @@ impl AppRuntime {
             None => None,
         };
         let current_track = self.playback.current_track().cloned().or(restored_track);
+        let current_skip_segments = match current_track.as_ref() {
+            Some(track) => self.skip_segments_for_track(&track.id)?,
+            None => Vec::new(),
+        };
         let position_ms = if self.playback.current_track().is_some() {
             self.playback.elapsed().as_millis().min(u64::MAX as u128) as u64
         } else {
@@ -860,6 +942,7 @@ impl AppRuntime {
             active_lyric_index: self.lyrics.active_line_index(position_ms),
             lyrics_offset_ms: self.lyrics.offset_ms(),
             lyrics_speed_percent: self.lyrics.speed_percent(),
+            current_skip_segments,
             providers: self.providers.providers(),
         })
     }
@@ -1015,6 +1098,112 @@ mod tests {
                 .any(|provider| provider.id == "youtube")
         );
         assert_eq!(app.database().get_setting("youtube_cookie").unwrap(), None);
+    }
+
+    #[test]
+    fn skip_ranges_round_trip_per_track_and_normalize_overlaps() {
+        let app = runtime();
+        let first = TrackId("local:one".into());
+        let second = TrackId("local:two".into());
+        app.set_skip_segments_for_track(
+            &first,
+            &[
+                SkipSegment {
+                    start_ms: 30_000,
+                    end_ms: 45_000,
+                },
+                SkipSegment {
+                    start_ms: 10_000,
+                    end_ms: 30_000,
+                },
+            ],
+        )
+        .unwrap();
+        app.set_skip_segments_for_track(
+            &second,
+            &[SkipSegment {
+                start_ms: 5_000,
+                end_ms: 8_000,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            app.skip_segments_for_track(&first).unwrap(),
+            vec![SkipSegment {
+                start_ms: 10_000,
+                end_ms: 45_000
+            }]
+        );
+        assert_eq!(
+            app.skip_segments_for_track(&second).unwrap(),
+            vec![SkipSegment {
+                start_ms: 5_000,
+                end_ms: 8_000
+            }]
+        );
+        app.set_skip_segments_for_track(&first, &[]).unwrap();
+        assert!(app.skip_segments_for_track(&first).unwrap().is_empty());
+        assert_eq!(app.skip_segments_for_track(&second).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn player_view_exposes_skip_ranges_for_the_restored_current_track() {
+        let mut app = runtime();
+        let id = TrackId("local:one".into());
+        let ranges = [SkipSegment {
+            start_ms: 12_000,
+            end_ms: 18_000,
+        }];
+        app.set_skip_segments_for_track(&id, &ranges).unwrap();
+        app.restored_track_id = Some(id);
+        assert_eq!(app.view_state().unwrap().current_skip_segments, ranges);
+    }
+
+    #[test]
+    fn skip_ranges_reject_invalid_or_excessive_edits_without_overwriting_saved_state() {
+        let app = runtime();
+        let id = TrackId("local:one".into());
+        let saved = [SkipSegment {
+            start_ms: 1_000,
+            end_ms: 2_000,
+        }];
+        app.set_skip_segments_for_track(&id, &saved).unwrap();
+        assert!(
+            app.set_skip_segments_for_track(
+                &id,
+                &[SkipSegment {
+                    start_ms: 3_000,
+                    end_ms: 3_000
+                }]
+            )
+            .is_err()
+        );
+        let excessive = (0..=MAX_SKIP_SEGMENTS_PER_TRACK)
+            .map(|index| SkipSegment {
+                start_ms: index as u64 * 2_000,
+                end_ms: index as u64 * 2_000 + 1_000,
+            })
+            .collect::<Vec<_>>();
+        assert!(app.set_skip_segments_for_track(&id, &excessive).is_err());
+        assert_eq!(app.skip_segments_for_track(&id).unwrap(), saved);
+    }
+
+    #[test]
+    fn malformed_skip_settings_fail_closed_and_are_repaired_on_next_save() {
+        let app = runtime();
+        let id = TrackId("local:one".into());
+        app.set_setting("rust_skip_segments_v1", "not-json")
+            .unwrap();
+        assert!(app.skip_segments_for_track(&id).unwrap().is_empty());
+        app.set_skip_segments_for_track(
+            &id,
+            &[SkipSegment {
+                start_ms: 100,
+                end_ms: 200,
+            }],
+        )
+        .unwrap();
+        assert_eq!(app.skip_segments_for_track(&id).unwrap()[0].end_ms, 200);
     }
 
     #[test]

@@ -62,7 +62,7 @@ Reference roots: `core/app/src/main/java/com/music/audify/playback/` and `core/a
 | Audio focus, noisy-route handling, Bluetooth and output device selection | Partial: the Android service requests/releases `AudioFocusRequest`, forwards permanent/transient/duck/gain events to Rust, and registers `ACTION_AUDIO_BECOMING_NOISY`. `AudioEngine` applies atomic output gain in the CPAL and Android AAudio callbacks; Rust reduces gain to 20% on `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` and restores the previous gain on focus gain. Transient focus loss pauses and resumes only if playback was active; permanent focus loss pauses without auto-resume; noisy-route events pause. Bluetooth device enumeration/routing, wired/USB output selection and physical-device tests remain unimplemented |
 | Crossfade, gapless, replay gain, DSP/equalizer and spatial processing | Not migrated or not parity-verified |
 | USB/bit-perfect/exclusive output and DAC capability negotiation | Not migrated |
-| Playback speed, seek, skip segments and advanced queue editing | Not parity-verified |
+| Playback speed, seek, skip segments and advanced queue editing | Partial: occurrence-aware queue editing is implemented; the 2026-11-29 Rust slice adds normalized per-track skip-range domain logic, validated timestamp parsing, a versioned SQLite-settings payload, and a basic Now Playing range editor. Automatic playhead seeking, inline dual-handle timeline editing, per-range management, and full legacy migration are not implemented; do not count skip-segment playback as migrated |
 | Podcasts and long-form playback | Not migrated |
 
 ## Providers, accounts and data
@@ -235,6 +235,14 @@ Do not remove legacy source until the relevant feature group passes this definit
 - The Slint Lyrics action now tries timed YouTube captions before the unsynchronized Lyrics tab. Caption cue content is treated as a last-resort lyric source; it may contain speech or music cues and is not represented as word-synchronized.
 - Added tests for the exact protobuf/base64 payload and timestamped cue parsing.
 - Validation: `cargo fmt --all`, `cargo test -p audify-providers --offline` (27 provider tests), `cargo test --workspace --offline` (**110 tests**), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, and non-packaging Android workspace checks for `aarch64-linux-android` and `x86_64-linux-android` passed.
+
+### 2026-11-29 — Rust skip-range model, persistence and player editor
+
+- Recovered and completed the interrupted `audify-core::skip_segments` domain module. It validates half-open intervals, parses `m:ss` / `h:mm:ss` timestamps with fractional seconds, formats positions, merges overlapping or adjacent ranges, and checks duration bounds.
+- Added `AppRuntime` per-track read/write APIs using the versioned `rust_skip_segments_v1` settings key. Writes reject invalid ranges and more than 25 entries, normalize overlaps, preserve other tracks, and remove a track's key when its ranges are cleared. Corrupt settings fail closed and are repaired on the next explicit save.
+- Added a basic Now Playing editor for adding and clearing ranges, with duration validation and display of saved ranges. This is not the original inline dual-handle timeline editor.
+- Added core and runtime tests for parsing, normalization, boundary behavior, per-track persistence, clear semantics, malformed data, and rejected writes.
+- Validation: `cargo fmt --all`; the full workspace suite passed before the final view-state assertion (152 tests), then `cargo test -p audify-core -p audify-runtime -p audify-app --offline` passed after final wiring (66 tests), and `cargo clippy --workspace --all-targets --offline -- -D warnings` passed after final wiring. `git diff --check` passed. This host currently has only `x86_64-pc-windows-msvc` installed, so Android target checks could not be rerun here. Automatic skip seeking is explicitly not implemented because `AudioEngine` has no decoder seek-control channel yet.
 
 ### 2026-11-29 — YouTube authenticated Innertube session
 
