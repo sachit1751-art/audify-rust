@@ -347,6 +347,72 @@ impl AppRuntime {
         Ok(changed)
     }
 
+    /// Imports resumable partials left in the provider cache after a process
+    /// death. Sidecars contain a stable track ID and HTTP validator, never a
+    /// signed stream URL or authentication material.
+    pub fn reconcile_downloads_in(&self, cache_directory: &Path) -> RuntimeResult<usize> {
+        let entries = match std::fs::read_dir(cache_directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(StorageError::Io(error).into()),
+        };
+        let mut imported = 0;
+        for entry in entries {
+            let entry = entry.map_err(StorageError::Io)?;
+            let metadata_path = entry.path();
+            let Some(metadata_name) = metadata_path.file_name().and_then(|name| name.to_str())
+            else {
+                continue;
+            };
+            let Some(partial_name) = metadata_name.strip_suffix(".meta") else {
+                continue;
+            };
+            let Some(destination_name) = partial_name.strip_suffix(".partial") else {
+                continue;
+            };
+            let Ok(contents) = std::fs::read_to_string(&metadata_path) else {
+                continue;
+            };
+            let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&contents) else {
+                continue;
+            };
+            let Some(track_id) = metadata.get("track_id").and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let track_id = TrackId(track_id.to_owned());
+            if self.database.load_track(&track_id)?.is_none() {
+                continue;
+            }
+            let partial_path = metadata_path.with_file_name(partial_name);
+            let partial_metadata = match std::fs::metadata(&partial_path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error).into()),
+            };
+            let destination = metadata_path.with_file_name(destination_name);
+            if self
+                .database
+                .load_download(&track_id)?
+                .is_some_and(|record| record.state == "completed" && destination.is_file())
+            {
+                continue;
+            }
+            self.database.save_download(&DownloadRecord {
+                track_id,
+                destination: destination.to_string_lossy().into_owned(),
+                state: "interrupted".into(),
+                bytes_downloaded: partial_metadata.len(),
+                total_bytes: metadata
+                    .get("total_bytes")
+                    .and_then(serde_json::Value::as_u64),
+            })?;
+            imported += 1;
+        }
+        Ok(imported + self.reconcile_downloads()?)
+    }
+
     pub fn play_downloaded_track(&mut self, track_id: &TrackId) -> RuntimeResult<u64> {
         self.reconcile_downloads()?;
         let download = self
@@ -1505,6 +1571,45 @@ mod tests {
         assert!(app.remove_download(&track.id).unwrap());
         assert!(!partial.exists());
         assert!(!metadata.exists());
+    }
+
+    #[test]
+    fn cache_scan_imports_provider_partial_sidecars_for_resume() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        let track = track("jiosaavn:resume-after-restart");
+        database.save_track(&track).unwrap();
+        let cache = std::env::temp_dir().join(format!(
+            "audify-resume-cache-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&cache).unwrap();
+        let destination = cache.join("jiosaavn_resume.m4a");
+        let partial = download_partial_path(&destination);
+        let metadata = download_partial_metadata_path(&destination);
+        std::fs::write(&partial, b"partial-data").unwrap();
+        std::fs::write(
+            &metadata,
+            serde_json::json!({
+                "track_id": track.id.0,
+                "total_bytes": 100,
+                "validator_header": "etag",
+                "validator_value": "\"stable\""
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let app = AppRuntime::new(database).unwrap();
+        assert_eq!(app.reconcile_downloads_in(&cache).unwrap(), 1);
+        let recovered = app.database().load_download(&track.id).unwrap().unwrap();
+        assert_eq!(recovered.state, "interrupted");
+        assert_eq!(recovered.bytes_downloaded, 12);
+        assert_eq!(recovered.total_bytes, Some(100));
+        assert!(app.remove_download(&track.id).unwrap());
+        assert!(!partial.exists());
+        assert!(!metadata.exists());
+        let _ = std::fs::remove_dir(cache);
     }
 
     #[test]

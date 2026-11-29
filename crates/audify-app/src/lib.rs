@@ -35,6 +35,10 @@ fn run_ui(
     let runtime = Rc::new(RefCell::new(
         AppRuntime::new(database).expect("failed to initialize Audify runtime"),
     ));
+    runtime
+        .borrow()
+        .reconcile_downloads_in(&provider_cache_directory)
+        .expect("failed to reconcile provider download cache");
     let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
     #[cfg(target_os = "android")]
     let media_session =
@@ -430,6 +434,14 @@ fn run_ui(
             }
             return;
         };
+        if let Err(error) = app.borrow().database().save_track(&track) {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    format!("Could not save track metadata before download: {error:?}").into(),
+                );
+            }
+            return;
+        }
         let manager = app.borrow().providers().clone();
         let (sender, receiver) = mpsc::channel();
         let cache_directory = provider_cache_for_play.clone();
@@ -446,7 +458,58 @@ fn run_ui(
                 format!("Resolving and caching {}…", track.title).into(),
             );
         }
-        poll_provider_download(weak.clone(), receiver, Rc::clone(&app));
+        poll_provider_download(
+            weak.clone(),
+            receiver,
+            Rc::clone(&app),
+            provider_cache_for_play.clone(),
+        );
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    let provider_cache_for_resume = provider_cache_directory.clone();
+    window.on_resume_downloaded_track(move |track_id| {
+        let id = TrackId(track_id.to_string());
+        let track = match app.borrow().database().load_track(&id) {
+            Ok(Some(track)) => track,
+            Ok(None) => {
+                if let Some(window) = weak.upgrade() {
+                    window.set_provider_search_status(
+                        "Track metadata for this partial download is missing.".into(),
+                    );
+                }
+                return;
+            }
+            Err(error) => {
+                if let Some(window) = weak.upgrade() {
+                    window.set_provider_search_status(
+                        format!("Could not load interrupted download: {error:?}").into(),
+                    );
+                }
+                return;
+            }
+        };
+        let manager = app.borrow().providers().clone();
+        let cache_directory = provider_cache_for_resume.clone();
+        let worker_track = track.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = manager
+                .download_track_blocking(&worker_track, cache_directory)
+                .map(|path| (worker_track, path))
+                .map_err(|error| format!("Could not resume provider download: {error:?}"));
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window.set_provider_search_status(format!("Resuming {}…", track.title).into());
+        }
+        poll_provider_download(
+            weak.clone(),
+            receiver,
+            Rc::clone(&app),
+            provider_cache_for_resume.clone(),
+        );
     });
 
     let weak = window.as_weak();
@@ -1205,6 +1268,7 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
                     download.state
                 )),
                 playable: download.state == "completed",
+                resumable: download.state == "interrupted",
             })
         })
         .collect::<Vec<_>>();
@@ -1500,6 +1564,7 @@ fn poll_provider_download(
     window: slint::Weak<MainWindow>,
     receiver: Receiver<Result<(Track, std::path::PathBuf), String>>,
     app: Rc<RefCell<AppRuntime>>,
+    cache_directory: std::path::PathBuf,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
@@ -1521,11 +1586,15 @@ fn poll_provider_download(
                 }
             }
             Ok(Err(error)) => {
+                let _ = app.borrow().reconcile_downloads_in(&cache_directory);
                 if let Some(window) = window.upgrade() {
                     window.set_provider_search_status(error.into());
+                    sync_navigation(&window, &app.borrow());
                 }
             }
-            Err(TryRecvError::Empty) => poll_provider_download(window, receiver, app),
+            Err(TryRecvError::Empty) => {
+                poll_provider_download(window, receiver, app, cache_directory)
+            }
             Err(TryRecvError::Disconnected) => {
                 if let Some(window) = window.upgrade() {
                     window.set_provider_search_status(

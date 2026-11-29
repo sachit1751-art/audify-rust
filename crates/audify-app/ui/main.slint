@@ -33,6 +33,7 @@ export struct DownloadRow {
     artist: string,
     details: string,
     playable: bool,
+    resumable: bool,
 }
 
 export struct QueueRow {
@@ -297,6 +298,7 @@ export component MainWindow inherits Window {
     callback setting-changed(string, string);
     callback open-download-manager();
     callback play-downloaded-track(string);
+    callback resume-downloaded-track(string);
     callback remove-downloaded-track(string);
     callback open-library-collection(string);
     callback open-library-entity(string, string);
@@ -693,6 +695,7 @@ export component MainWindow inherits Window {
                                 Text { text: download.artist + " · " + download.details; color: root.app-muted-text; font-size: 10px; overflow: elide; }
                             }
                             Button { text: "Play"; enabled: download.playable; clicked => { root.play-downloaded-track(download.id); } }
+                            Button { text: "Resume"; enabled: download.resumable; clicked => { root.resume-downloaded-track(download.id); } }
                             Button { text: "Remove"; clicked => { root.remove-downloaded-track(download.id); } }
                         }
                     }

@@ -16,13 +16,14 @@ use futures_util::StreamExt;
 use http_body_util::{BodyExt, Empty};
 use hyper::{
     Request, StatusCode,
-    header::{ACCEPT, USER_AGENT},
+    header::{ACCEPT, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, USER_AGENT},
 };
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
+use serde::{Deserialize, Serialize};
 
 pub use jiosaavn::JioSaavnProvider;
 pub use lrc_red::LrcRedProvider;
@@ -40,6 +41,14 @@ pub struct ProviderInfo {
 #[derive(Clone, Default)]
 pub struct ProviderManager {
     providers: Vec<Arc<dyn MusicProvider>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PartialDownloadMetadata {
+    track_id: String,
+    total_bytes: Option<u64>,
+    validator_header: Option<String>,
+    validator_value: Option<String>,
 }
 
 impl ProviderManager {
@@ -140,31 +149,6 @@ impl ProviderManager {
         if url.scheme() != "https" {
             return Err(ProviderError::Unsupported);
         }
-        let connector = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_only()
-            .enable_http1()
-            .build();
-        let client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>> =
-            Client::builder(TokioExecutor::new()).build(connector);
-        let request = Request::get(url.as_str())
-            .header(ACCEPT, "audio/*,application/octet-stream;q=0.9,*/*;q=0.8")
-            .header(USER_AGENT, "Audify-Rust/0.1")
-            .body(Empty::<Bytes>::new())
-            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
-        let response = client
-            .request(request)
-            .await
-            .map_err(|error| ProviderError::Network(error.to_string()))?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ProviderError::RateLimited {
-                retry_after_ms: None,
-            });
-        }
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus(response.status().as_u16()));
-        }
-
         let mut name = track
             .id
             .0
@@ -197,45 +181,167 @@ impl ProviderManager {
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         let destination = directory.join(format!("{name}.{extension}"));
         let temporary = directory.join(format!("{name}.{extension}.partial"));
-        let mut file = tokio::fs::File::create(&temporary)
+        let metadata_path = directory.join(format!("{name}.{extension}.partial.meta"));
+        let mut metadata = tokio::fs::read_to_string(&metadata_path)
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_str::<PartialDownloadMetadata>(&value).ok())
+            .filter(|metadata| metadata.track_id == track.id.0);
+        let mut offset = tokio::fs::metadata(&temporary)
+            .await
+            .ok()
+            .map_or(0, |metadata| metadata.len());
+        offset = resumable_offset(offset, metadata.as_ref(), &track.id.0);
+        if offset == 0 {
+            offset = 0;
+            metadata = None;
+            let _ = tokio::fs::remove_file(&temporary).await;
+            let _ = tokio::fs::remove_file(&metadata_path).await;
+        }
+
+        let connector = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .build();
+        let client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(connector);
+        let previous_validator = metadata.as_ref().and_then(|metadata| {
+            Some((
+                metadata.validator_header.as_deref()?,
+                metadata.validator_value.as_deref()?,
+            ))
+        });
+        let mut response =
+            request_download_response(&client, url.as_str(), offset, previous_validator).await?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: None,
+            });
+        }
+
+        let mut expected_total = None;
+        if offset > 0 && response.status() == StatusCode::PARTIAL_CONTENT {
+            let range = response
+                .headers()
+                .get(hyper::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_download_content_range);
+            let validator = download_validator(&response);
+            let validator_matches = metadata.as_ref().is_some_and(|saved| {
+                saved.validator_header.as_deref()
+                    == validator.as_ref().map(|(name, _)| name.as_str())
+                    && saved.validator_value.as_deref()
+                        == validator.as_ref().map(|(_, value)| value.as_str())
+            });
+            if let Some((_start, _end, total)) = range.filter(|(start, _, _)| *start == offset)
+                && validator_matches
+            {
+                expected_total = Some(total);
+            } else {
+                offset = 0;
+                response = request_download_response(&client, url.as_str(), 0, None).await?;
+            }
+        } else if offset > 0 && response.status() == StatusCode::OK {
+            // If-Range failed or the origin ignored Range: this is a fresh full body.
+            offset = 0;
+        } else if offset > 0 {
+            offset = 0;
+            response = request_download_response(&client, url.as_str(), 0, None).await?;
+        }
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: None,
+            });
+        }
+        if !response.status().is_success() {
+            return Err(ProviderError::HttpStatus(response.status().as_u16()));
+        }
+        if response.status() == StatusCode::PARTIAL_CONTENT && expected_total.is_none() {
+            let (start, _end, total) = response
+                .headers()
+                .get(hyper::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_download_content_range)
+                .ok_or_else(|| {
+                    ProviderError::InvalidResponse("invalid download Content-Range".into())
+                })?;
+            if start != 0 {
+                return Err(ProviderError::InvalidResponse(
+                    "download range did not start at byte zero".into(),
+                ));
+            }
+            expected_total = Some(total);
+        } else if expected_total.is_none() {
+            expected_total = response
+                .headers()
+                .get(hyper::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|length| length.saturating_add(offset));
+        }
+        let validator = download_validator(&response);
+        let partial_metadata = PartialDownloadMetadata {
+            track_id: track.id.0.clone(),
+            total_bytes: expected_total,
+            validator_header: validator.as_ref().map(|(name, _)| name.clone()),
+            validator_value: validator.map(|(_, value)| value),
+        };
+        tokio::fs::write(
+            &metadata_path,
+            serde_json::to_vec(&partial_metadata)
+                .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?,
+        )
+        .await
+        .map_err(|error| ProviderError::Network(error.to_string()))?;
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(offset > 0)
+            .truncate(offset == 0)
+            .open(&temporary)
             .await
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         let mut body = response.into_body().into_data_stream();
-        let mut total = 0_u64;
+        let mut total = offset;
         while let Some(chunk) = body.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(error) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&temporary).await;
-                    return Err(ProviderError::Network(error.to_string()));
-                }
+                Err(error) => return Err(ProviderError::Network(error.to_string())),
             };
             total = total.saturating_add(chunk.len() as u64);
             if total > 512 * 1024 * 1024 {
                 drop(file);
                 let _ = tokio::fs::remove_file(&temporary).await;
+                let _ = tokio::fs::remove_file(&metadata_path).await;
                 return Err(ProviderError::InvalidResponse(
                     "provider stream exceeds 512 MiB safety limit".into(),
                 ));
             }
-            if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
-                drop(file);
-                let _ = tokio::fs::remove_file(&temporary).await;
-                return Err(ProviderError::Network(error.to_string()));
-            }
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+                .await
+                .map_err(|error| ProviderError::Network(error.to_string()))?;
+            tokio::io::AsyncWriteExt::flush(&mut file)
+                .await
+                .map_err(|error| ProviderError::Network(error.to_string()))?;
         }
-        if let Err(error) = tokio::io::AsyncWriteExt::flush(&mut file).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(ProviderError::Network(error.to_string()));
-        }
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
         drop(file);
         if total == 0 {
             let _ = tokio::fs::remove_file(&temporary).await;
+            let _ = tokio::fs::remove_file(&metadata_path).await;
             return Err(ProviderError::InvalidResponse(
                 "provider returned an empty audio stream".into(),
             ));
+        }
+        if expected_total.is_some_and(|expected| expected != total) {
+            return Err(ProviderError::InvalidResponse(format!(
+                "download is incomplete ({total} of {} bytes); retry to resume",
+                expected_total.unwrap_or_default()
+            )));
         }
         if destination.exists() {
             tokio::fs::remove_file(&destination)
@@ -245,6 +351,7 @@ impl ProviderManager {
         tokio::fs::rename(&temporary, &destination)
             .await
             .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let _ = tokio::fs::remove_file(&metadata_path).await;
         Ok(destination)
     }
 
@@ -306,10 +413,127 @@ impl ProviderManager {
     }
 }
 
+async fn request_download_response(
+    client: &Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    url: &str,
+    offset: u64,
+    validator: Option<(&str, &str)>,
+) -> Result<hyper::Response<hyper::body::Incoming>, ProviderError> {
+    let mut request = Request::get(url)
+        .header(ACCEPT, "audio/*,application/octet-stream;q=0.9,*/*;q=0.8")
+        .header(USER_AGENT, "Audify-Rust/0.1");
+    if offset > 0 {
+        request = request.header(RANGE, format!("bytes={offset}-"));
+    }
+    if let Some((header, value)) = validator
+        && (header == "etag" || header == "last-modified")
+    {
+        request = request.header(IF_RANGE, value);
+    }
+    let request = request
+        .body(Empty::<Bytes>::new())
+        .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+    client
+        .request(request)
+        .await
+        .map_err(|error| ProviderError::Network(error.to_string()))
+}
+
+fn download_validator<B>(response: &hyper::Response<B>) -> Option<(String, String)> {
+    response
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.starts_with("W/"))
+        .map(|value| ("etag".into(), value.into()))
+        .or_else(|| {
+            response
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| ("last-modified".into(), value.into()))
+        })
+}
+
+fn parse_download_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let value = value.strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+}
+
+fn resumable_offset(
+    existing_bytes: u64,
+    metadata: Option<&PartialDownloadMetadata>,
+    track_id: &str,
+) -> u64 {
+    if existing_bytes > 0
+        && metadata.is_some_and(|metadata| {
+            metadata.track_id == track_id && metadata.validator_value.is_some()
+        })
+    {
+        existing_bytes
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use audify_core::TrackId;
+
+    #[test]
+    fn download_resume_requires_matching_track_and_strong_validator() {
+        let metadata = PartialDownloadMetadata {
+            track_id: "jiosaavn:one".into(),
+            total_bytes: Some(100),
+            validator_header: Some("etag".into()),
+            validator_value: Some("\"stable\"".into()),
+        };
+        assert_eq!(resumable_offset(40, Some(&metadata), "jiosaavn:one"), 40);
+        assert_eq!(resumable_offset(40, Some(&metadata), "jiosaavn:two"), 0);
+        let no_validator = PartialDownloadMetadata {
+            validator_value: None,
+            ..metadata.clone()
+        };
+        assert_eq!(resumable_offset(40, Some(&no_validator), "jiosaavn:one"), 0);
+        assert_eq!(resumable_offset(0, Some(&metadata), "jiosaavn:one"), 0);
+    }
+
+    #[test]
+    fn parses_download_content_range_without_accepting_unknown_total() {
+        assert_eq!(
+            parse_download_content_range("bytes 50-99/100"),
+            Some((50, 99, 100))
+        );
+        assert_eq!(parse_download_content_range("bytes 50-99/*"), None);
+        assert_eq!(parse_download_content_range("bytes */100"), None);
+    }
+
+    #[test]
+    fn download_validator_prefers_strong_etag_then_last_modified() {
+        let strong = hyper::Response::builder()
+            .header(ETAG, "\"strong\"")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(
+            download_validator(&strong),
+            Some(("etag".into(), "\"strong\"".into()))
+        );
+        let weak = hyper::Response::builder()
+            .header(ETAG, "W/\"weak\"")
+            .header(LAST_MODIFIED, "Sun, 29 Nov 2026 08:00:00 GMT")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(
+            download_validator(&weak),
+            Some((
+                "last-modified".into(),
+                "Sun, 29 Nov 2026 08:00:00 GMT".into()
+            ))
+        );
+    }
 
     #[test]
     fn manager_reports_registered_subsonic_provider_without_exposing_credentials() {
