@@ -222,6 +222,7 @@ export component MainWindow inherits Window {
     in-out property <[SkipSegmentRow]> skip-segment-items: [];
     in-out property <string> skip-segment-start: "";
     in-out property <string> skip-segment-end: "";
+    in-out property <int> editing-skip-segment-index: -1;
     in-out property <string> lyrics-status: "";
     in-out property <[PlaylistRow]> playlist-items: [];
     in-out property <[DownloadRow]> download-items: [];
@@ -293,6 +294,7 @@ export component MainWindow inherits Window {
     callback lyrics-clicked();
     callback fetch-lyrics();
     callback add-skip-segment(string, string);
+    callback save-skip-segment(int, string, string);
     callback clear-skip-segments();
     callback remove-skip-segment(int);
     callback create-playlist(string);
@@ -1098,7 +1100,16 @@ export component MainWindow inherits Window {
                         spacing: 6px;
                         LineEdit { horizontal-stretch: 1; text <=> root.skip-segment-start; placeholder-text: "From 0:30"; }
                         LineEdit { horizontal-stretch: 1; text <=> root.skip-segment-end; placeholder-text: "To 0:45"; }
-                        Button { text: "Add"; clicked => { root.add-skip-segment(root.skip-segment-start, root.skip-segment-end); } }
+                        Button {
+                            text: root.editing-skip-segment-index >= 0 ? "Save" : "Add";
+                            clicked => {
+                                if root.editing-skip-segment-index >= 0 {
+                                    root.save-skip-segment(root.editing-skip-segment-index, root.skip-segment-start, root.skip-segment-end);
+                                } else {
+                                    root.add-skip-segment(root.skip-segment-start, root.skip-segment-end);
+                                }
+                            }
+                        }
                     }
                     if root.skip-segment-items.length == 0 : Text { text: "No skip ranges saved."; color: root.app-muted-text; font-size: 11px; }
                     for segment in root.skip-segment-items : HorizontalBox {
@@ -1110,6 +1121,14 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                         }
                         Button { text: "Remove"; clicked => { root.remove-skip-segment(segment.index); } }
+                        Button {
+                            text: "Edit";
+                            clicked => {
+                                root.skip-segment-start = segment.start;
+                                root.skip-segment-end = segment.end;
+                                root.editing-skip-segment-index = segment.index;
+                            }
+                        }
                     }
                     if root.skip-segment-items.length > 0 : Button { text: "Clear all ranges"; clicked => { root.clear-skip-segments(); } }
                 }

@@ -681,8 +681,54 @@ fn run_ui(
                 Ok(()) => {
                     window.set_skip_segment_start("".into());
                     window.set_skip_segment_end("".into());
+                    window.set_editing_skip_segment_index(-1);
                     window.set_scan_status(
                         "Skip range saved. Automatic seeking is not enabled yet.".into(),
+                    );
+                }
+                Err(message) => window.set_scan_status(message.into()),
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_save_skip_segment(move |index, start, end| {
+        let result = (|| {
+            let start_ms = parse_skip_timestamp(start.as_str()).ok_or("Invalid start time")?;
+            let end_ms = parse_skip_timestamp(end.as_str()).ok_or("Invalid end time")?;
+            if end_ms <= start_ms {
+                return Err("End time must be after start time");
+            }
+            let app = app.borrow();
+            let track = app
+                .view_state()
+                .map_err(|_| "Could not read current track")?
+                .current_track
+                .ok_or("No track is currently selected")?;
+            if track.duration_ms.is_some_and(|duration| end_ms > duration) {
+                return Err("End time exceeds track duration");
+            }
+            let mut segments = app
+                .skip_segments_for_track(&track.id)
+                .map_err(|_| "Could not load saved skip ranges")?;
+            let index = usize::try_from(index).map_err(|_| "Invalid skip range index")?;
+            if index >= segments.len() {
+                return Err("Skip range no longer exists");
+            }
+            segments[index] = SkipSegment { start_ms, end_ms };
+            app.set_skip_segments_for_track(&track.id, &segments)
+                .map_err(|_| "Could not save skip ranges")
+        })();
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(()) => {
+                    window.set_skip_segment_start("".into());
+                    window.set_skip_segment_end("".into());
+                    window.set_editing_skip_segment_index(-1);
+                    window.set_scan_status(
+                        "Skip range updated. Automatic seeking is not enabled yet.".into(),
                     );
                 }
                 Err(message) => window.set_scan_status(message.into()),
@@ -705,6 +751,7 @@ fn run_ui(
                 .map_err(|_| "Could not clear skip ranges")
         })();
         if let Some(window) = weak.upgrade() {
+            window.set_editing_skip_segment_index(-1);
             window.set_scan_status(
                 if result.is_ok() {
                     "Skip ranges cleared."
@@ -739,6 +786,7 @@ fn run_ui(
                 .map_err(|_| "Could not save skip ranges")
         })();
         if let Some(window) = weak.upgrade() {
+            window.set_editing_skip_segment_index(-1);
             window.set_scan_status(
                 if result.is_ok() {
                     "Skip range removed."
