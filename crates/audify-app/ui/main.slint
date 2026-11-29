@@ -15,6 +15,12 @@ export struct ProviderRow {
     configured: bool,
 }
 
+export struct LyricRow {
+    timestamp: string,
+    text: string,
+    active: bool,
+}
+
 component NavigationItem inherits Rectangle {
     in property <string> label;
     in property <string> glyph;
@@ -152,6 +158,10 @@ export component MainWindow inherits Window {
     in-out property <[TrackRow]> search-results: [];
     in-out property <[TrackRow]> recent-items: [];
     in-out property <[ProviderRow]> provider-items: [];
+    in-out property <[TrackRow]> queue-items: [];
+    in-out property <[LyricRow]> lyric-items: [];
+    in-out property <string> repeat-mode-label: "Off";
+    in-out property <bool> shuffle-enabled: false;
     in-out property <string> search-query: "";
     in-out property <string> scan-status: "";
     in-out property <bool> playing: false;
@@ -176,6 +186,12 @@ export component MainWindow inherits Window {
     callback search-changed(string);
     callback search-submitted(string);
     callback scan-library-clicked();
+    callback previous-clicked();
+    callback next-clicked();
+    callback repeat-clicked();
+    callback shuffle-clicked();
+    callback queue-clicked();
+    callback lyrics-clicked();
 
     VerticalBox {
         padding: 0px;
@@ -460,6 +476,81 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+                if root.current-route == "Now Playing" : VerticalBox {
+                    alignment: center;
+                    spacing: 14px;
+                    Rectangle {
+                        width: min(root.width - 72px, 300px);
+                        height: min(root.width - 72px, 300px);
+                        border-radius: 18px;
+                        background: root.app-surface;
+                        Text {
+                            text: "♪";
+                            color: root.app-muted-text;
+                            font-size: 88px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text { text: root.track-title; color: root.app-text; font-size: 22px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                    Text { text: root.artist-name; color: root.app-muted-text; font-size: 14px; horizontal-alignment: center; }
+                    Rectangle {
+                        height: 4px;
+                        background: root.app-selected-surface;
+                        border-radius: 2px;
+                        Rectangle { width: parent.width * root.playback-progress; height: parent.height; background: root.app-accent; border-radius: 2px; }
+                    }
+                    HorizontalBox {
+                        alignment: center;
+                        spacing: 24px;
+                        Button { text: "|◀"; clicked => { root.previous-clicked(); } }
+                        Button { text: root.playing ? "Ⅱ" : "▶"; clicked => { root.play-clicked(); } }
+                        Button { text: "▶|"; clicked => { root.next-clicked(); } }
+                    }
+                    HorizontalBox {
+                        alignment: center;
+                        spacing: 10px;
+                        Button { text: root.shuffle-enabled ? "Shuffle: On" : "Shuffle: Off"; clicked => { root.shuffle-clicked(); } }
+                        Button { text: "Repeat: " + root.repeat-mode-label; clicked => { root.repeat-clicked(); } }
+                    }
+                    HorizontalBox {
+                        alignment: center;
+                        spacing: 10px;
+                        Button { text: "Queue"; clicked => { root.queue-clicked(); } }
+                        Button { text: "Lyrics"; clicked => { root.lyrics-clicked(); } }
+                    }
+                }
+                if root.current-route == "Queue" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: "Up next"; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.queue-items.length == 0 : Text { text: "Your queue is empty."; color: root.app-muted-text; font-size: 13px; }
+                    for track in root.queue-items : Rectangle {
+                        height: 54px;
+                        background: root.app-surface;
+                        border-radius: 10px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            }
+                            Text { text: track.duration; color: root.app-muted-text; font-size: 11px; vertical-alignment: center; }
+                        }
+                    }
+                }
+                if root.current-route == "Lyrics" : VerticalBox {
+                    spacing: 12px;
+                    Text { text: "Lyrics"; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.lyric-items.length == 0 : Text { text: "Synchronized lyrics are not available for this track yet."; color: root.app-muted-text; font-size: 14px; wrap: word-wrap; }
+                    for line in root.lyric-items : VerticalBox {
+                        spacing: 3px;
+                        Text { text: line.timestamp; color: root.app-muted-text; font-size: 10px; }
+                        Text { text: line.text; color: line.active ? root.app-accent : root.app-text; font-size: line.active ? 20px : 16px; font-weight: line.active ? 700 : 500; wrap: word-wrap; }
                     }
                 }
             }

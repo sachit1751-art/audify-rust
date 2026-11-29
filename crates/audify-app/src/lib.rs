@@ -1,4 +1,5 @@
 use audify_core::{AppDestination, AppRoute, AppTab, Track, TrackId};
+use audify_playback::RepeatMode;
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -194,6 +195,73 @@ fn run_ui(
         }
     });
 
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_previous_clicked(move || {
+        let mut app = app.borrow_mut();
+        let _ = app.play_previous();
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_next_clicked(move || {
+        let mut app = app.borrow_mut();
+        let _ = app.play_next();
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_shuffle_clicked(move || {
+        let mut app = app.borrow_mut();
+        if let Ok(state) = app.view_state() {
+            let _ = app.set_shuffle(!state.shuffle_enabled);
+        }
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_repeat_clicked(move || {
+        let mut app = app.borrow_mut();
+        if let Ok(state) = app.view_state() {
+            let next = match state.repeat_mode {
+                RepeatMode::Off => RepeatMode::All,
+                RepeatMode::All => RepeatMode::One,
+                RepeatMode::One => RepeatMode::Off,
+            };
+            let _ = app.set_repeat_mode(next);
+        }
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_queue_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::PlayerQueue);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_lyrics_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::Lyrics);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
     sync_navigation(&window, &runtime.borrow());
     window.run()
 }
@@ -228,6 +296,32 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         })
         .collect::<Vec<_>>();
     window.set_provider_items(ModelRc::new(VecModel::from(providers)));
+    let queue_tracks = state
+        .queue
+        .iter()
+        .map(|entry| entry.track.clone())
+        .collect::<Vec<_>>();
+    window.set_queue_items(track_rows(&queue_tracks, &state.favorites));
+    let lyric_rows = state
+        .lyrics
+        .iter()
+        .enumerate()
+        .map(|(index, line)| LyricRow {
+            timestamp: SharedString::from(format_timestamp(line.start_ms)),
+            text: SharedString::from(line.text.as_str()),
+            active: state.active_lyric_index == Some(index),
+        })
+        .collect::<Vec<_>>();
+    window.set_lyric_items(ModelRc::new(VecModel::from(lyric_rows)));
+    window.set_shuffle_enabled(state.shuffle_enabled);
+    window.set_repeat_mode_label(
+        match state.repeat_mode {
+            RepeatMode::Off => "Off",
+            RepeatMode::All => "All",
+            RepeatMode::One => "One",
+        }
+        .into(),
+    );
     let search_results = runtime
         .search_library(window.get_search_query().as_str())
         .unwrap_or_default();
@@ -270,6 +364,11 @@ fn format_duration(duration_ms: Option<u64>) -> String {
         return String::new();
     };
     let total_seconds = duration_ms / 1000;
+    format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+fn format_timestamp(timestamp_ms: u64) -> String {
+    let total_seconds = timestamp_ms / 1000;
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
 }
 
