@@ -1,0 +1,212 @@
+import { Button, HorizontalBox, ScrollView, VerticalBox } from "std-widgets.slint";
+
+export struct WearQueueItem {
+    key: string,
+    index: int,
+    title: string,
+    artist: string,
+    current: bool,
+}
+
+export struct WearOutputItem {
+    id: int,
+    name: string,
+    kind: string,
+    active: bool,
+}
+
+export struct WearPodcastShowItem {
+    id: string,
+    title: string,
+    description: string,
+    category: string,
+    episode-count: int,
+}
+
+export struct WearPodcastEpisodeItem {
+    id: string,
+    title: string,
+    published: string,
+    duration: string,
+    progress: string,
+    completed: bool,
+}
+
+export component WearWindow inherits Window {
+    title: "Audify Wear";
+    width: 454px;
+    height: 454px;
+    background: #000000;
+
+    in-out property <string> route: "player";
+    in-out property <string> link-status: "Connecting to phone…";
+    in-out property <string> track-title: "Audify";
+    in-out property <string> artist: "Waiting for your phone";
+    in-out property <bool> playing: false;
+    in-out property <float> progress: 0;
+    in-out property <string> elapsed: "0:00";
+    in-out property <string> duration: "0:00";
+    in-out property <bool> can-like: false;
+    in-out property <bool> liked: false;
+    in-out property <bool> shuffle: false;
+    in-out property <int> repeat-mode: 0;
+    in-out property <[WearQueueItem]> queue-items: [];
+    in-out property <[WearOutputItem]> outputs-items: [];
+    in-out property <[WearPodcastShowItem]> podcast-shows: [];
+    in-out property <[WearPodcastEpisodeItem]> podcast-episodes: [];
+    in-out property <string> status: "";
+
+    callback refresh();
+    callback toggle-play();
+    callback next-clicked();
+    callback previous-clicked();
+    callback like-clicked();
+    callback shuffle-clicked();
+    callback repeat-clicked();
+    callback open-queue();
+    callback open-more();
+    callback open-outputs();
+    callback open-podcasts();
+    callback queue-select(string, int);
+    callback output-select(int);
+    callback podcast-select(string);
+    callback podcast-play(string);
+    callback back-clicked();
+
+    Rectangle {
+        x: 10px; y: 10px;
+        width: root.width - 20px;
+        height: root.height - 20px;
+        border-radius: 217px;
+        border-width: 1px;
+        border-color: #242832;
+        background: #080a0f;
+
+        if root.route == "player" : VerticalBox {
+            x: 42px; y: 48px;
+            width: root.width - 84px;
+            height: root.height - 96px;
+            alignment: center;
+            spacing: 8px;
+            Text { text: "AUDIFY"; color: #a6c5ff; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
+            Text { text: root.link-status; color: #858e9d; font-size: 10px; horizontal-alignment: center; }
+            Rectangle { height: 10px; }
+            Text { text: root.track-title; color: #f5f6f8; font-size: 20px; font-weight: 700; horizontal-alignment: center; wrap: word-wrap; overflow: elide; }
+            Text { text: root.artist; color: #9ca5b3; font-size: 13px; horizontal-alignment: center; overflow: elide; }
+            Rectangle { height: 6px; }
+            Rectangle {
+                width: parent.width;
+                height: 3px;
+                border-radius: 2px;
+                background: #343a46;
+                Rectangle { width: parent.width * root.progress; height: parent.height; border-radius: 2px; background: #a6c5ff; }
+            }
+            Text { text: root.elapsed + "  /  " + root.duration; color: #7e8998; font-size: 10px; horizontal-alignment: center; }
+            HorizontalBox {
+                spacing: 10px;
+                Button { text: "|◀"; clicked => { root.previous-clicked(); } }
+                Button { text: root.playing ? "Ⅱ" : "▶"; clicked => { root.toggle-play(); } }
+                Button { text: "▶|"; clicked => { root.next-clicked(); } }
+            }
+            HorizontalBox {
+                spacing: 8px;
+                Button { text: root.can-like ? (root.liked ? "♥" : "♡") : "·"; enabled: root.can-like; clicked => { root.like-clicked(); } }
+                Button { text: "Queue"; clicked => { root.open-queue(); } }
+                Button { text: "More"; clicked => { root.open-more(); } }
+            }
+            Text { text: root.status; color: #a6c5ff; font-size: 10px; horizontal-alignment: center; wrap: word-wrap; }
+        }
+
+        if root.route == "queue" : VerticalBox {
+            x: 42px; y: 48px;
+            width: root.width - 84px;
+            height: root.height - 96px;
+            spacing: 8px;
+            Text { text: "UP NEXT"; color: #f4f6f9; font-size: 17px; font-weight: 700; horizontal-alignment: center; }
+            Button { text: "Back to player"; clicked => { root.back-clicked(); } }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalBox {
+                    spacing: 5px;
+                    for item[index] in root.queue-items : Button {
+                        text: (item.current ? "▶  " : "") + item.title + " · " + item.artist;
+                        clicked => { root.queue-select(item.key, item.index); }
+                    }
+                }
+            }
+        }
+
+        if root.route == "more" : VerticalBox {
+            x: 42px; y: 48px;
+            width: root.width - 84px;
+            height: root.height - 96px;
+            alignment: center;
+            spacing: 8px;
+            Text { text: "MORE"; color: #f4f6f9; font-size: 17px; font-weight: 700; horizontal-alignment: center; }
+            Button { text: "Back to player"; clicked => { root.back-clicked(); } }
+            Button { text: root.shuffle ? "Shuffle · On" : "Shuffle · Off"; clicked => { root.shuffle-clicked(); } }
+            Button { text: root.repeat-mode == 1 ? "Repeat · One" : (root.repeat-mode == 2 ? "Repeat · All" : "Repeat · Off"); clicked => { root.repeat-clicked(); } }
+            Button { text: "Audio output"; clicked => { root.open-outputs(); } }
+            Button { text: "Podcasts"; clicked => { root.open-podcasts(); } }
+            Button { text: "Refresh from phone"; clicked => { root.refresh(); } }
+            Text { text: root.status; color: #a6c5ff; font-size: 10px; horizontal-alignment: center; wrap: word-wrap; }
+        }
+
+        if root.route == "outputs" : VerticalBox {
+            x: 42px; y: 48px;
+            width: root.width - 84px;
+            height: root.height - 96px;
+            spacing: 8px;
+            Text { text: "AUDIO OUTPUT"; color: #f4f6f9; font-size: 16px; font-weight: 700; horizontal-alignment: center; }
+            Button { text: "Back"; clicked => { root.back-clicked(); } }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalBox {
+                    spacing: 5px;
+                    for output[index] in root.outputs-items : Button {
+                        text: (output.active ? "✓  " : "") + output.name + " · " + output.kind;
+                        clicked => { root.output-select(output.id); }
+                    }
+                }
+            }
+        }
+
+        if root.route == "podcasts" : VerticalBox {
+            x: 42px; y: 48px;
+            width: root.width - 84px;
+            height: root.height - 96px;
+            spacing: 8px;
+            Text { text: "PODCASTS"; color: #f4f6f9; font-size: 16px; font-weight: 700; horizontal-alignment: center; }
+            Button { text: "Back"; clicked => { root.back-clicked(); } }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalBox {
+                    spacing: 5px;
+                    for show[index] in root.podcast-shows : Button {
+                        text: show.title + " · " + show.episode-count + " episodes";
+                        clicked => { root.podcast-select(show.id); }
+                    }
+                }
+            }
+        }
+
+        if root.route == "episodes" : VerticalBox {
+            x: 42px; y: 48px;
+            width: root.width - 84px;
+            height: root.height - 96px;
+            spacing: 8px;
+            Text { text: "EPISODES"; color: #f4f6f9; font-size: 16px; font-weight: 700; horizontal-alignment: center; }
+            Button { text: "Back to shows"; clicked => { root.route = "podcasts"; } }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalBox {
+                    spacing: 5px;
+                    for episode[index] in root.podcast-episodes : Button {
+                        text: (episode.completed ? "✓  " : "▶  ") + episode.title + " · " + episode.duration;
+                        clicked => { root.podcast-play(episode.id); }
+                    }
+                }
+            }
+        }
+    }
+}

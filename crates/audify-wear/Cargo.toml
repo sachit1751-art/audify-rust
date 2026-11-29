@@ -1,0 +1,48 @@
+[package]
+name = "audify-wear"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "renderer-skia", "accessibility", "compat-1-2", "image-default-formats", "std"] }
+jni = "0.21.1"
+
+[package.metadata.android]
+package = "com.music.audify"
+apk_name = "AudifyWear"
+build_targets = ["aarch64-linux-android", "x86_64-linux-android", "armv7-linux-androideabi"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 30
+target_sdk_version = 35
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.WAKE_LOCK"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MODIFY_AUDIO_SETTINGS"
+
+[package.metadata.android.application]
+label = "Audify Wear"
+has_code = false
+extract_native_libs = true
+uses_cleartext_traffic = false
+theme = "@android:style/Theme.Material.Light.NoActionBar"
+
+[package.metadata.android.application.activity]
+name = "android.app.NativeActivity"
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+exported = true
+launch_mode = "singleTask"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
+
+[build-dependencies]
+slint-build = "=1.19.1"

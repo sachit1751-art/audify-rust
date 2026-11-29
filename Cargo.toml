@@ -1,7 +1,7 @@
 ﻿[workspace]
 resolver = "3"
 exclude = ["desktop"]
-members = ["crates/audify-app", "crates/audify-audio", "crates/audify-core", "crates/audify-playback", "crates/audify-providers", "crates/audify-runtime", "crates/audify-storage", "crates/audify-tv"]
+members = ["crates/audify-app", "crates/audify-audio", "crates/audify-core", "crates/audify-playback", "crates/audify-providers", "crates/audify-runtime", "crates/audify-storage", "crates/audify-tv", "crates/audify-wear"]
 
 [workspace.package]
 version = "0.1.0"
