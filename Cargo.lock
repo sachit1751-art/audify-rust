@@ -603,6 +603,7 @@ name = "audify-tv"
 version = "0.1.0"
 dependencies = [
  "audify-core",
+ "audify-playback",
  "audify-providers",
  "audify-runtime",
  "audify-storage",

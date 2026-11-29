@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 audify-core.workspace = true
+audify-playback.workspace = true
 audify-runtime.workspace = true
 audify-storage.workspace = true
 audify-providers.workspace = true

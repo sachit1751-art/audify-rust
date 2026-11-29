@@ -1,6 +1,7 @@
-use audify_core::Track;
 #[cfg(target_os = "android")]
 use audify_core::TrackId;
+use audify_core::{StreamVariant, Track};
+use audify_playback::{AudioEngine, PreparedAudio};
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -10,7 +11,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "android")]
 mod android_media;
@@ -37,6 +38,26 @@ fn rows(tracks: &[Track]) -> ModelRc<TvTrackRow> {
     ))
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn stream_extension(mime_type: &str) -> &'static str {
+    match mime_type.split(';').next().unwrap_or(mime_type).trim() {
+        "audio/mpeg" => "mp3",
+        "audio/aac" | "audio/mp4a-latm" => "aac",
+        "audio/mp4" => "m4a",
+        "audio/webm" => "webm",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/wav" | "audio/wave" => "wav",
+        _ => "audio",
+    }
+}
+
 fn sync_tv(window: &TvWindow, app: &AppRuntime) {
     if let Ok(state) = app.view_state() {
         window.set_library_items(rows(&state.library));
@@ -49,6 +70,18 @@ fn sync_tv(window: &TvWindow, app: &AppRuntime) {
             |track| track.artist.clone().into(),
         ));
         window.set_playing(state.is_playing);
+        let queue = state
+            .queue
+            .iter()
+            .map(|entry| TvQueueRow {
+                id: entry.occurrence_id.to_string().into(),
+                title: entry.track.title.clone().into(),
+                artist: entry.track.artist.clone().into(),
+                current: Some(entry.occurrence_id) == state.current_occurrence_id,
+            })
+            .collect::<Vec<_>>();
+        window.set_queue_items(ModelRc::new(VecModel::from(queue)));
+        window.set_output_volume(app.playback_volume());
     }
 }
 
@@ -72,6 +105,57 @@ fn run_tv(
         if let Some(window) = weak.upgrade() {
             window.set_section(section);
             sync_tv(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_queue_item_selected(move |occurrence_id| {
+        let result = occurrence_id
+            .parse::<u64>()
+            .map_err(|_| "Invalid queue occurrence".to_owned())
+            .and_then(|occurrence_id| {
+                app.borrow_mut()
+                    .play_queue_occurrence(occurrence_id)
+                    .map_err(|error| format!("Queue playback failed: {error:?}"))
+            });
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window.set_status(error.into());
+            }
+            sync_tv(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_queue_item_removed(move |occurrence_id| {
+        let result = occurrence_id
+            .parse::<u64>()
+            .map_err(|_| "Invalid queue occurrence".to_owned())
+            .and_then(|occurrence_id| {
+                app.borrow_mut()
+                    .remove_queue_occurrence(occurrence_id)
+                    .map_err(|error| format!("Queue removal failed: {error:?}"))
+            });
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(true) => window.set_status("Queue item removed".into()),
+                Ok(false) => window.set_status("Queue item no longer exists".into()),
+                Err(error) => window.set_status(error.into()),
+            }
+            sync_tv(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_volume_adjusted(move |delta| {
+        let mut app = app.borrow_mut();
+        let volume = (app.playback_volume() + delta).clamp(0.0, 1.0);
+        app.set_playback_volume(volume);
+        if let Some(window) = weak.upgrade() {
+            sync_tv(&window, &app);
         }
     });
 
@@ -158,6 +242,59 @@ fn run_tv(
             window.set_status(format!("Resolving and caching {}…", track.title).into());
         }
         poll_provider_download(weak.clone(), receiver, Rc::clone(&app));
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    let results = Rc::clone(&provider_tracks);
+    window.on_provider_stream_selected(move |track_id| {
+        let track = results
+            .borrow()
+            .iter()
+            .find(|track| track.id.0 == track_id.as_str())
+            .cloned();
+        let Some(track) = track else {
+            if let Some(window) = weak.upgrade() {
+                window.set_status(
+                    "Search again; that provider result is no longer available.".into(),
+                );
+            }
+            return;
+        };
+        let manager = app.borrow().providers().clone();
+        let worker_track = track.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = manager
+                .resolve_stream_blocking(&worker_track)
+                .map_err(|error| format!("Stream resolution failed: {error:?}"))
+                .and_then(|variants| {
+                    variants
+                        .into_iter()
+                        .filter(|variant| {
+                            variant
+                                .expires_at_epoch_ms
+                                .is_none_or(|expiry| expiry > now_ms().saturating_add(30_000))
+                        })
+                        .max_by_key(|variant| variant.bitrate.unwrap_or(0))
+                        .ok_or_else(|| "No unexpired provider stream was returned.".to_owned())
+                })
+                .and_then(|variant| {
+                    if !variant.url.starts_with("https://") {
+                        return Err("Provider returned a non-HTTPS stream URL.".into());
+                    }
+                    let mime = variant.mime_type.as_deref().unwrap_or("audio/mp4");
+                    let hint = format!("stream.{}", stream_extension(mime));
+                    let prepared = AudioEngine::prepare_url(&variant.url, hint)
+                        .map_err(|error| format!("Remote audio preparation failed: {error:?}"))?;
+                    Ok((worker_track, variant, prepared))
+                });
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window.set_status(format!("Opening stream: {}…", track.title).into());
+        }
+        poll_provider_stream(weak.clone(), receiver, Rc::clone(&app));
     });
 
     #[cfg(target_os = "android")]
@@ -339,6 +476,39 @@ fn poll_provider_download(
             Err(TryRecvError::Disconnected) => {
                 if let Some(window) = window.upgrade() {
                     window.set_status("Provider download stopped unexpectedly.".into());
+                }
+            }
+        }
+    });
+}
+
+fn poll_provider_stream(
+    window: slint::Weak<TvWindow>,
+    receiver: Receiver<Result<(Track, StreamVariant, PreparedAudio), String>>,
+    app: Rc<RefCell<AppRuntime>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(75), move || {
+        match receiver.try_recv() {
+            Ok(Ok((track, variant, prepared))) => {
+                let mut app = app.borrow_mut();
+                let result = app.play_provider_stream(&track, variant, prepared);
+                if let Some(window) = window.upgrade() {
+                    match result {
+                        Ok(_) => window.set_status(format!("Streaming {}", track.title).into()),
+                        Err(error) => window.set_status(format!("Stream failed: {error:?}").into()),
+                    }
+                    sync_tv(&window, &app);
+                }
+            }
+            Ok(Err(error)) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_status(error.into());
+                }
+            }
+            Err(TryRecvError::Empty) => poll_provider_stream(window, receiver, app),
+            Err(TryRecvError::Disconnected) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_status("Provider stream worker stopped unexpectedly.".into());
                 }
             }
         }
