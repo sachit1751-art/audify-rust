@@ -6,6 +6,8 @@ mod youtube;
 mod youtube_cipher;
 
 use std::{
+    collections::HashSet,
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -40,6 +42,16 @@ pub struct ProviderInfo {
     pub name: String,
     pub configured: bool,
 }
+
+/// Result of one independently cancellable item in a bounded download batch.
+#[derive(Debug)]
+pub struct DownloadOutcome {
+    pub track: Track,
+    pub result: Result<PathBuf, ProviderError>,
+}
+
+/// Matches the original application's four concurrent download workers.
+pub const DOWNLOAD_WORKERS: usize = 4;
 
 #[derive(Clone, Default)]
 pub struct ProviderManager {
@@ -407,6 +419,59 @@ impl ProviderManager {
         Ok(destination)
     }
 
+    /// Downloads a batch with four concurrent workers. Each track has its own
+    /// cancellation token, duplicate provider-qualified IDs are collapsed
+    /// before any network request, and completion results retain their track
+    /// identity even when workers finish out of order.
+    pub async fn download_tracks_with_progress<F>(
+        &self,
+        requests: Vec<(Track, Arc<AtomicBool>)>,
+        cache_directory: impl AsRef<Path>,
+        progress: F,
+    ) -> Vec<DownloadOutcome>
+    where
+        F: Fn(&Track, u64, Option<u64>) + Send + Sync + 'static,
+    {
+        let requests = deduplicate_download_requests(requests);
+        let cache_directory = cache_directory.as_ref().to_path_buf();
+        let progress = Arc::new(progress);
+        let tasks = requests.into_iter().map(|(track, cancelled)| {
+            let directory = cache_directory.clone();
+            let progress = Arc::clone(&progress);
+            async move {
+                let result = self
+                    .download_track_with_progress(&track, directory, cancelled, |bytes, total| {
+                        progress(&track, bytes, total);
+                    })
+                    .await;
+                DownloadOutcome { track, result }
+            }
+        });
+        run_download_workers(tasks).await
+    }
+
+    /// Blocking adapter for UI/platform worker threads. It never runs on the
+    /// Slint event loop and preserves the same per-track cancellation contract.
+    pub fn download_tracks_blocking_with_progress<F>(
+        &self,
+        requests: Vec<(Track, Arc<AtomicBool>)>,
+        cache_directory: impl AsRef<Path>,
+        progress: F,
+    ) -> Result<Vec<DownloadOutcome>, ProviderError>
+    where
+        F: Fn(&Track, u64, Option<u64>) + Send + Sync + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        Ok(runtime.block_on(self.download_tracks_with_progress(
+            requests,
+            cache_directory,
+            progress,
+        )))
+    }
+
     pub fn download_track_blocking(
         &self,
         track: &Track,
@@ -487,6 +552,26 @@ impl ProviderManager {
     }
 }
 
+fn deduplicate_download_requests(
+    requests: Vec<(Track, Arc<AtomicBool>)>,
+) -> Vec<(Track, Arc<AtomicBool>)> {
+    let mut seen = HashSet::new();
+    requests
+        .into_iter()
+        .filter(|(track, _)| seen.insert(track.id.0.clone()))
+        .collect()
+}
+
+async fn run_download_workers<T, F>(tasks: impl IntoIterator<Item = F>) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    futures_util::stream::iter(tasks)
+        .buffer_unordered(DOWNLOAD_WORKERS)
+        .collect()
+        .await
+}
+
 async fn request_download_response(
     client: &Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
     url: &str,
@@ -563,6 +648,59 @@ fn resumable_offset(
 mod tests {
     use super::*;
     use audify_core::TrackId;
+
+    fn sample_track(id: &str) -> Track {
+        Track {
+            id: TrackId(id.into()),
+            title: id.into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_ms: None,
+            artwork_url: None,
+        }
+    }
+
+    #[test]
+    fn download_batch_deduplicates_track_ids_before_network_work() {
+        let first = sample_track("youtube:one");
+        let duplicate = sample_track("youtube:one");
+        let other_provider = sample_track("jiosaavn:one");
+        let first_cancel = Arc::new(AtomicBool::new(false));
+        let duplicate_cancel = Arc::new(AtomicBool::new(false));
+        let other_cancel = Arc::new(AtomicBool::new(false));
+        let requests = deduplicate_download_requests(vec![
+            (first.clone(), Arc::clone(&first_cancel)),
+            (duplicate, duplicate_cancel),
+            (other_provider.clone(), Arc::clone(&other_cancel)),
+        ]);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, first);
+        assert_eq!(requests[1].0, other_provider);
+        assert!(Arc::ptr_eq(&requests[0].1, &first_cancel));
+        assert!(Arc::ptr_eq(&requests[1].1, &other_cancel));
+    }
+
+    #[tokio::test]
+    async fn download_batch_never_exceeds_four_concurrent_workers() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let tasks = (0..13).map(|_| {
+            let active = Arc::clone(&active);
+            let maximum = Arc::clone(&maximum);
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                maximum.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        run_download_workers(tasks).await;
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(maximum.load(Ordering::SeqCst), DOWNLOAD_WORKERS);
+    }
 
     #[test]
     fn download_resume_requires_matching_track_and_strong_validator() {

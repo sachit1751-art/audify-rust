@@ -297,6 +297,37 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Persist a provider download intent before a worker starts resolving its
+    /// stream. If the process dies before a transfer sidecar exists, startup
+    /// turns this queued record into an interrupted item that can be resumed.
+    pub fn queue_provider_download(
+        &self,
+        track: &Track,
+        cache_directory: &Path,
+    ) -> RuntimeResult<bool> {
+        self.database.save_track(track)?;
+        if let Some(record) = self.database.load_download(&track.id)? {
+            match record.state.as_str() {
+                "completed" | "queued" | "downloading" => return Ok(false),
+                // Keep the partial destination and validator metadata intact;
+                // the provider downloader will resume from its sidecar.
+                "interrupted" => return Ok(true),
+                _ => {}
+            }
+        }
+        std::fs::create_dir_all(cache_directory).map_err(StorageError::Io)?;
+        let destination =
+            cache_directory.join(format!("{}.queued", safe_download_name(&track.id.0)));
+        self.database.save_download(&DownloadRecord {
+            track_id: track.id.clone(),
+            destination: destination.to_string_lossy().into_owned(),
+            state: "queued".into(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+        })?;
+        Ok(true)
+    }
+
     /// Repairs download records after an interrupted process or missing cache
     /// file. Partial files are retained and their actual size is restored so a
     /// provider retry can resume; signed stream URLs are never persisted.
@@ -306,6 +337,7 @@ impl AppRuntime {
             let destination = Path::new(&record.destination);
             let partial = download_partial_path(destination);
             let next = match record.state.as_str() {
+                "queued" => Some(("interrupted", 0, record.total_bytes)),
                 "completed" => match std::fs::metadata(destination) {
                     Ok(metadata) => {
                         let actual = metadata.len();
@@ -336,11 +368,19 @@ impl AppRuntime {
                     }
                     Err(error) => return Err(StorageError::Io(error).into()),
                 },
-                "downloading" | "interrupted" => match std::fs::metadata(&partial) {
+                "downloading" => match std::fs::metadata(&partial) {
                     Ok(metadata) => Some(("interrupted", metadata.len(), record.total_bytes)),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         Some(("failed", record.bytes_downloaded, record.total_bytes))
                     }
+                    Err(error) => return Err(StorageError::Io(error).into()),
+                },
+                // A queued item may be interrupted before its provider has
+                // created a partial file. Keep it resumable rather than
+                // misclassifying an absent partial as a failed transfer.
+                "interrupted" => match std::fs::metadata(&partial) {
+                    Ok(metadata) => Some(("interrupted", metadata.len(), record.total_bytes)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => return Err(StorageError::Io(error).into()),
                 },
                 _ => None,
@@ -1090,6 +1130,24 @@ fn download_partial_path(destination: &Path) -> std::path::PathBuf {
     let mut path = destination.as_os_str().to_os_string();
     path.push(".partial");
     path.into()
+}
+
+fn safe_download_name(track_id: &str) -> String {
+    let name = track_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if name.is_empty() {
+        "track".into()
+    } else {
+        name
+    }
 }
 
 fn download_partial_metadata_path(destination: &Path) -> std::path::PathBuf {
@@ -1865,6 +1923,54 @@ mod tests {
         assert!(app.remove_download(&track.id).unwrap());
         assert!(!partial.exists());
         assert!(!metadata.exists());
+    }
+
+    #[test]
+    fn queued_download_intent_survives_restart_as_resumable_interrupted_record() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        let app = AppRuntime::new(database).unwrap();
+        let track = track("youtube:queued-before-transfer");
+        let cache = std::env::temp_dir().join(format!(
+            "audify-queued-cache-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        assert!(app.queue_provider_download(&track, &cache).unwrap());
+        let queued = app.database().load_download(&track.id).unwrap().unwrap();
+        assert_eq!(queued.state, "queued");
+        assert_eq!(queued.bytes_downloaded, 0);
+        assert!(
+            queued
+                .destination
+                .ends_with("youtube_queued-before-transfer.queued")
+        );
+        assert!(!app.queue_provider_download(&track, &cache).unwrap());
+
+        // Startup reconciliation is the same transition used by AppRuntime::new.
+        assert_eq!(app.reconcile_downloads().unwrap(), 1);
+        let restored = app.database().load_download(&track.id).unwrap().unwrap();
+        assert_eq!(restored.state, "interrupted");
+        assert_eq!(restored.bytes_downloaded, 0);
+        assert!(app.queue_provider_download(&track, &cache).unwrap());
+        assert_eq!(
+            app.database()
+                .load_download(&track.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "interrupted",
+            "re-enqueue must not overwrite a resumable interrupted record"
+        );
+        assert_eq!(app.reconcile_downloads().unwrap(), 0);
+        assert_eq!(
+            app.database()
+                .load_download(&track.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "interrupted"
+        );
+        let _ = std::fs::remove_dir_all(cache);
     }
 
     #[test]

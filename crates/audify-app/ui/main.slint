@@ -369,6 +369,7 @@ export component MainWindow inherits Window {
     callback search-jiosaavn(string);
     callback search-youtube(string);
     callback provider-track-selected(string);
+    callback download-all-provider-tracks();
     callback provider-stream-selected(string);
     callback scan-library-clicked();
     callback previous-clicked();
@@ -868,6 +869,11 @@ export component MainWindow inherits Window {
                         color: root.app-muted-text;
                         font-size: 11px;
                         wrap: word-wrap;
+                    }
+                    if root.provider-search-results.length > 0 : Button {
+                        text: "Download all " + root.provider-search-results.length + " results";
+                        enabled: !root.download-active;
+                        clicked => { root.download-all-provider-tracks(); }
                     }
                     for remote-track in root.provider-search-results : Rectangle {
                         height: 56px;

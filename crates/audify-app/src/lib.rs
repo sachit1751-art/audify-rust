@@ -3,7 +3,7 @@ use audify_core::{
     SmartPlaylistSort, StreamVariant, Track, TrackId, format_skip_timestamp,
 };
 use audify_playback::{AudioEngine, PreparedAudio, RepeatMode};
-use audify_providers::{LrcLibProvider, LrcRedProvider, YouTubeMusicProvider};
+use audify_providers::{DownloadOutcome, LrcLibProvider, LrcRedProvider, YouTubeMusicProvider};
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -19,6 +19,7 @@ use std::time::Duration;
 enum ProviderDownloadMessage {
     Progress { downloaded: u64, total: Option<u64> },
     Finished(Result<(Track, std::path::PathBuf), String>),
+    BatchFinished(Result<Vec<DownloadOutcome>, String>),
 }
 
 #[cfg(target_os = "android")]
@@ -507,19 +508,33 @@ fn run_ui(
             }
             return;
         };
-        if let Err(error) = app.borrow().database().save_track(&track) {
-            if let Some(window) = weak.upgrade() {
-                window.set_provider_search_status(
-                    format!("Could not save track metadata before download: {error:?}").into(),
-                );
-            }
-            return;
-        }
         if active_download_for_play.borrow().is_some() {
             if let Some(window) = weak.upgrade() {
                 window.set_provider_search_status(
                     "A provider download is already active. Cancel it before starting another."
                         .into(),
+                );
+            }
+            return;
+        }
+        let should_download = match app
+            .borrow()
+            .queue_provider_download(&track, &provider_cache_for_play)
+        {
+            Ok(should_download) => should_download,
+            Err(error) => {
+                if let Some(window) = weak.upgrade() {
+                    window.set_provider_search_status(
+                        format!("Could not persist download intent: {error:?}").into(),
+                    );
+                }
+                return;
+            }
+        };
+        if !should_download {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "This track is already downloaded or queued.".into(),
                 );
             }
             return;
@@ -565,6 +580,103 @@ fn run_ui(
             provider_cache_for_play.clone(),
             Rc::clone(&active_download_for_play),
             notifier_for_play.clone(),
+            notification_title,
+        );
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    let provider_tracks_for_batch = Rc::clone(&provider_tracks);
+    let provider_cache_for_batch = provider_cache_directory.clone();
+    let active_download_for_batch = Rc::clone(&active_download_cancel);
+    let notifier_for_batch = download_notifier.clone();
+    window.on_download_all_provider_tracks(move || {
+        if active_download_for_batch.borrow().is_some() {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "A provider download batch is already active.".into(),
+                );
+            }
+            return;
+        }
+        let tracks = provider_tracks_for_batch.borrow().clone();
+        if tracks.is_empty() {
+            return;
+        }
+        let mut accepted = Vec::new();
+        for track in tracks {
+            match app
+                .borrow()
+                .queue_provider_download(&track, &provider_cache_for_batch)
+            {
+                Ok(true) => accepted.push(track),
+                Ok(false) => {}
+                Err(error) => {
+                    if let Some(window) = weak.upgrade() {
+                        window.set_provider_search_status(
+                            format!("Could not persist download intent: {error:?}").into(),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        if accepted.is_empty() {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "All search results are already downloaded or queued.".into(),
+                );
+            }
+            return;
+        }
+        let manager = app.borrow().providers().clone();
+        let (sender, receiver) = mpsc::channel();
+        let cache_directory = provider_cache_for_batch.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *active_download_for_batch.borrow_mut() = Some(Arc::clone(&cancel));
+        let requests = accepted
+            .into_iter()
+            .map(|track| (track, Arc::clone(&cancel)))
+            .collect::<Vec<_>>();
+        let count = requests.len();
+        let notification_title = format!("Downloading {count} tracks");
+        if let Err(error) = notifier_for_batch.start(&notification_title, Arc::clone(&cancel)) {
+            eprintln!("Audify: could not start batch download foreground service: {error}");
+        }
+        let worker_cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let progress_sender = sender.clone();
+            let result = manager
+                .download_tracks_blocking_with_progress(
+                    requests,
+                    cache_directory,
+                    move |_track, downloaded, total| {
+                        if !worker_cancel.load(Ordering::Acquire) {
+                            let _ = progress_sender
+                                .send(ProviderDownloadMessage::Progress { downloaded, total });
+                        }
+                    },
+                )
+                .map_err(|error| format!("Could not run provider download queue: {error:?}"));
+            let _ = sender.send(ProviderDownloadMessage::BatchFinished(result));
+        });
+        if let Some(window) = weak.upgrade() {
+            window.set_download_active(true);
+            window.set_download_progress_text(
+                format!("Queued {count} tracks · up to 4 workers").into(),
+            );
+            window.set_provider_search_status(
+                format!("Downloading {count} unique tracks with up to four concurrent workers…")
+                    .into(),
+            );
+        }
+        poll_provider_download(
+            weak.clone(),
+            receiver,
+            Rc::clone(&app),
+            provider_cache_for_batch.clone(),
+            Rc::clone(&active_download_for_batch),
+            notifier_for_batch.clone(),
             notification_title,
         );
     });
@@ -2064,6 +2176,60 @@ fn poll_provider_download(
                 }
             }
             Ok(ProviderDownloadMessage::Finished(Err(error))) => {
+                *active_cancel.borrow_mut() = None;
+                notifier.stop();
+                let _ = app.borrow().reconcile_downloads_in(&cache_directory);
+                if let Some(window) = window.upgrade() {
+                    window.set_download_active(false);
+                    window.set_provider_search_status(error.into());
+                    sync_navigation(&window, &app.borrow());
+                }
+            }
+            Ok(ProviderDownloadMessage::BatchFinished(Ok(outcomes))) => {
+                *active_cancel.borrow_mut() = None;
+                notifier.stop();
+                let mut completed = 0usize;
+                let mut failed = Vec::new();
+                {
+                    let app_ref = app.borrow();
+                    for outcome in outcomes {
+                        match outcome.result {
+                            Ok(path) => {
+                                match app_ref.record_completed_download(&outcome.track, &path) {
+                                    Ok(()) => completed += 1,
+                                    Err(error) => {
+                                        failed.push(format!("{}: {error:?}", outcome.track.title))
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                failed.push(format!("{}: {error:?}", outcome.track.title))
+                            }
+                        }
+                    }
+                    let _ = app_ref.reconcile_downloads_in(&cache_directory);
+                }
+                if let Some(window) = window.upgrade() {
+                    window.set_download_active(false);
+                    window.set_download_progress_text("".into());
+                    let summary = if failed.is_empty() {
+                        format!("Saved {completed} tracks for offline playback.")
+                    } else {
+                        format!(
+                            "Saved {completed} tracks; {} failed or were cancelled. See Downloads to resume interrupted items.",
+                            failed.len()
+                        )
+                    };
+                    let detail = failed.into_iter().take(3).collect::<Vec<_>>().join(" · ");
+                    window.set_provider_search_status(if detail.is_empty() {
+                        summary.into()
+                    } else {
+                        format!("{summary} {detail}").into()
+                    });
+                    sync_navigation(&window, &app.borrow());
+                }
+            }
+            Ok(ProviderDownloadMessage::BatchFinished(Err(error))) => {
                 *active_cancel.borrow_mut() = None;
                 notifier.stop();
                 let _ = app.borrow().reconcile_downloads_in(&cache_directory);
