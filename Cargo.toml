@@ -16,6 +16,9 @@ audify-storage = { path = "crates/audify-storage" }
 audify-runtime = { path = "crates/audify-runtime" }
 audify-providers = { path = "crates/audify-providers" }
 
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

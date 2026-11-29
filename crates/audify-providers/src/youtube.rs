@@ -13,8 +13,10 @@ use hyper_util::{
 };
 use serde_json::{Value, json};
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::youtube_cipher::PlayerJsCipher;
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const CLIENT_VERSION: &str = "1.20260707.12.00";
@@ -29,6 +31,7 @@ type YouTubeHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 pub struct YouTubeMusicProvider {
     client: YouTubeHttpClient,
     auth: RwLock<Option<YouTubeAuth>>,
+    player_script: RwLock<Option<(Instant, String)>>,
 }
 
 /// Session material supplied by a platform-owned Google sign-in surface.
@@ -71,6 +74,7 @@ impl YouTubeMusicProvider {
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector),
             auth: RwLock::new(None),
+            player_script: RwLock::new(None),
         }
     }
 
@@ -276,6 +280,110 @@ impl YouTubeMusicProvider {
         Ok(value)
     }
 
+    async fn fetch_player_script(&self, video_id: &str) -> Result<String, ProviderError> {
+        if let Some((fetched_at, script)) = self
+            .player_script
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .as_ref()
+            && fetched_at.elapsed() < Duration::from_secs(30 * 60)
+        {
+            return Ok(script.clone());
+        }
+        let url = format!("https://www.youtube.com/watch?v={video_id}&hl=en");
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(url)
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .header(ACCEPT, "text/html,application/xhtml+xml");
+        if let Some(auth) = self
+            .auth
+            .read()
+            .map_err(|_| ProviderError::Unavailable)?
+            .clone()
+        {
+            builder = builder.header("Cookie", auth.cookie);
+        }
+        let request = builder
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ProviderError::HttpStatus(response.status().as_u16()));
+        }
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?
+            .to_bytes();
+        if bytes.len() > 12 * 1024 * 1024 {
+            return Err(ProviderError::InvalidResponse(
+                "YouTube watch page exceeds 12 MiB".into(),
+            ));
+        }
+        let html = std::str::from_utf8(&bytes)
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let script_path = extract_config_value(html, "PLAYER_JS_URL")
+            .or_else(|| extract_config_value(html, "jsUrl"))
+            .ok_or(ProviderError::Unavailable)?;
+        let script_url = if script_path.starts_with("https://") {
+            Url::parse(&script_path)
+                .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?
+        } else {
+            Url::parse(&format!(
+                "https://www.youtube.com{}",
+                if script_path.starts_with('/') {
+                    script_path
+                } else {
+                    format!("/{script_path}")
+                }
+            ))
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?
+        };
+        if script_url.host_str() != Some("www.youtube.com") || script_url.scheme() != "https" {
+            return Err(ProviderError::InvalidResponse(
+                "unexpected YouTube player script host".into(),
+            ));
+        }
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(script_url.as_str())
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ProviderError::HttpStatus(response.status().as_u16()));
+        }
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?
+            .to_bytes();
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(ProviderError::InvalidResponse(
+                "YouTube player script exceeds 8 MiB".into(),
+            ));
+        }
+        let script = String::from_utf8(bytes.to_vec())
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        *self
+            .player_script
+            .write()
+            .map_err(|_| ProviderError::Unavailable)? = Some((Instant::now(), script.clone()));
+        Ok(script)
+    }
+
     /// Retrieves the unsynchronized lyrics text exposed by the video's YouTube
     /// Music Lyrics tab. Timed captions are handled separately by transcript APIs.
     pub async fn lyrics(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
@@ -465,10 +573,23 @@ impl MusicProvider for YouTubeMusicProvider {
                     continue;
                 }
             };
-            match parse_player_audio_formats(&response) {
+            match parse_player_audio_formats(&response, None) {
                 Ok(variants) if !variants.is_empty() => return Ok(variants),
-                Ok(_) => last_error = ProviderError::Unsupported,
-                Err(error @ ProviderError::AuthenticationRequired) => last_error = error,
+                Ok(_) | Err(ProviderError::Unsupported) => {
+                    match self.fetch_player_script(video_id).await {
+                        Ok(script) => match PlayerJsCipher::new(&script) {
+                            Some(cipher) => {
+                                match parse_player_audio_formats(&response, Some(&cipher)) {
+                                    Ok(variants) if !variants.is_empty() => return Ok(variants),
+                                    Ok(_) => last_error = ProviderError::Unsupported,
+                                    Err(error) => last_error = error,
+                                }
+                            }
+                            None => last_error = ProviderError::Unsupported,
+                        },
+                        Err(error) => last_error = error,
+                    }
+                }
                 Err(error) => last_error = error,
             }
         }
@@ -551,7 +672,10 @@ fn parse_search_tracks(root: &Value) -> Result<Vec<Track>, ProviderError> {
     Ok(tracks)
 }
 
-fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, ProviderError> {
+fn parse_player_audio_formats(
+    response: &Value,
+    cipher: Option<&PlayerJsCipher>,
+) -> Result<Vec<StreamVariant>, ProviderError> {
     let status = response
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -583,7 +707,7 @@ fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, Pr
         if !mime.is_some_and(|value| value.starts_with("audio/")) {
             continue;
         }
-        let Some(url) = format_stream_url(format) else {
+        let Some(url) = format_stream_url(format, cipher) else {
             continue;
         };
         let Ok(parsed) = Url::parse(&url) else {
@@ -616,28 +740,28 @@ fn parse_player_audio_formats(response: &Value) -> Result<Vec<StreamVariant>, Pr
     Ok(variants)
 }
 
-/// Resolves formats that already carry a usable signature. Encrypted `s`
-/// values are deliberately rejected until the player-JS decipher is ported;
-/// returning an unsigned URL would create a misleading, short-lived stream.
-fn format_stream_url(format: &Value) -> Option<String> {
+/// Resolves direct URLs and both pre-signed and player-JS-encrypted formats.
+/// A format is never returned with an undeciphered signature or `n` throttle.
+fn format_stream_url(format: &Value, cipher: Option<&PlayerJsCipher>) -> Option<String> {
     if let Some(url) = format.get("url").and_then(Value::as_str) {
-        return Some(url.to_owned());
+        return transform_throttle_parameter(url, cipher);
     }
-    let cipher = format
+    let cipher_text = format
         .get("signatureCipher")
         .or_else(|| format.get("cipher"))?
         .as_str()?;
-    let values = url::form_urlencoded::parse(cipher.as_bytes())
+    let values = url::form_urlencoded::parse(cipher_text.as_bytes())
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect::<std::collections::HashMap<_, _>>();
-    if values.contains_key("s") {
-        return None;
-    }
     let mut url = Url::parse(values.get("url")?).ok()?;
     if url.scheme() != "https" {
         return None;
     }
-    let signature = values.get("sig").or_else(|| values.get("signature"))?;
+    let signature = if let Some(signature) = values.get("sig").or_else(|| values.get("signature")) {
+        signature.clone()
+    } else {
+        cipher?.decipher_signature(values.get("s")?)?
+    };
     let parameter = values.get("sp").map(String::as_str).unwrap_or("signature");
     if !matches!(parameter, "signature" | "sig") {
         return None;
@@ -645,7 +769,31 @@ fn format_stream_url(format: &Value) -> Option<String> {
     if url.query_pairs().any(|(key, _)| key == parameter) {
         return None;
     }
-    url.query_pairs_mut().append_pair(parameter, signature);
+    url.query_pairs_mut().append_pair(parameter, &signature);
+    transform_throttle_parameter(url.as_str(), cipher)
+}
+
+fn transform_throttle_parameter(url: &str, cipher: Option<&PlayerJsCipher>) -> Option<String> {
+    let mut url = Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let throttle = url
+        .query_pairs()
+        .find(|(key, _)| key == "n")
+        .map(|(_, value)| value.into_owned());
+    if let Some(throttle) = throttle {
+        let transformed = cipher?.transform_n(&throttle)?;
+        let pairs = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        url.set_query(None);
+        for (key, value) in pairs {
+            url.query_pairs_mut()
+                .append_pair(&key, if key == "n" { &transformed } else { &value });
+        }
+    }
     Some(url.into())
 }
 
@@ -1006,7 +1154,7 @@ mod tests {
                 ]
             }
         });
-        let variants = parse_player_audio_formats(&response).unwrap();
+        let variants = parse_player_audio_formats(&response, None).unwrap();
         assert_eq!(variants.len(), 1);
         assert_eq!(variants[0].mime_type.as_deref(), Some("audio/webm"));
         assert_eq!(variants[0].bitrate, Some(160));
@@ -1016,7 +1164,7 @@ mod tests {
     #[test]
     fn accepts_pre_signed_signature_cipher_but_never_returns_undeciphered_s_values() {
         let signed = json!({"signatureCipher": "url=https%3A%2F%2Fmedia.example%2Faudio%3Fexpire%3D1900000000&sp=sig&sig=already-deciphered"});
-        let url = format_stream_url(&signed).unwrap();
+        let url = format_stream_url(&signed, None).unwrap();
         let parsed = Url::parse(&url).unwrap();
         assert_eq!(
             parsed
@@ -1028,17 +1176,57 @@ mod tests {
         );
 
         let encrypted = json!({"signatureCipher": "url=https%3A%2F%2Fmedia.example%2Faudio&s=encrypted-signature&sp=sig"});
-        assert_eq!(format_stream_url(&encrypted), None);
+        assert_eq!(format_stream_url(&encrypted, None), None);
         let insecure =
             json!({"signatureCipher": "url=http%3A%2F%2Fmedia.example%2Faudio&sig=valid"});
-        assert_eq!(format_stream_url(&insecure), None);
+        assert_eq!(format_stream_url(&insecure, None), None);
+    }
+
+    #[test]
+    fn decipher_resolves_encrypted_signature_and_transforms_throttle_parameter() {
+        let player_script = r#"
+            var SigOps = {
+                swap: function(a, b) { var c = a[0]; a[0] = a[b % a.length]; a[b] = c; },
+                reverse: function(a) { a.reverse(); }
+            };
+            function sigTransform(a) {
+                a = a.split(""); SigOps.swap(a, 2); SigOps.reverse(a); return a.join("");
+            }
+            function nTransform(a) { return a.split("").reverse().join(""); }
+            var signature = "x"; var q = signature||sigTransform(x);
+            n&&(n=nTransform(n));
+        "#;
+        let cipher = PlayerJsCipher::new(player_script).unwrap();
+        let encrypted = json!({
+            "mimeType": "audio/webm; codecs=opus",
+            "bitrate": 160000,
+            "signatureCipher": "url=https%3A%2F%2Fmedia.example%2Faudio%3Fn%3Dabcdef&sp=sig&s=abcdef"
+        });
+        let url = format_stream_url(&encrypted, Some(&cipher)).unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "sig")
+                .map(|(_, value)| value.into_owned())
+                .as_deref(),
+            Some("fedabc")
+        );
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "n")
+                .map(|(_, value)| value.into_owned())
+                .as_deref(),
+            Some("fedcba")
+        );
     }
 
     #[test]
     fn player_response_classifies_login_required_separately() {
         let response = json!({"playabilityStatus": {"status": "LOGIN_REQUIRED"}});
         assert_eq!(
-            parse_player_audio_formats(&response),
+            parse_player_audio_formats(&response, None),
             Err(ProviderError::AuthenticationRequired)
         );
     }

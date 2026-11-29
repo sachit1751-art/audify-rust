@@ -3,6 +3,7 @@ mod lrc_red;
 mod lrclib;
 mod subsonic;
 mod youtube;
+mod youtube_cipher;
 
 use std::{
     path::{Path, PathBuf},
