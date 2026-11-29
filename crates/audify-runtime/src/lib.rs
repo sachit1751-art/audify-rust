@@ -137,6 +137,14 @@ impl AppRuntime {
     pub fn playback(&self) -> &PlaybackSession {
         &self.playback
     }
+
+    pub fn set_playback_volume(&mut self, volume: f32) {
+        self.playback.set_volume(volume);
+    }
+
+    pub fn playback_volume(&self) -> f32 {
+        self.playback.volume()
+    }
     pub fn providers(&self) -> &ProviderManager {
         &self.providers
     }

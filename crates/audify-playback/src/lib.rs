@@ -51,6 +51,16 @@ impl PlaybackSession {
         self.repeat_mode
     }
 
+    pub fn set_volume(&self, volume: f32) {
+        if let Some(engine) = &self.engine {
+            engine.set_volume(volume);
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.engine.as_ref().map_or(1.0, AudioEngine::volume)
+    }
+
     pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
         self.repeat_mode = mode;
     }

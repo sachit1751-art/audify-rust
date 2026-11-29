@@ -1138,6 +1138,7 @@ fn run_ui(
             Rc::clone(session),
             commands,
             Rc::new(std::cell::Cell::new(false)),
+            Rc::new(std::cell::Cell::new(None)),
         );
     }
     let result = window.run();
@@ -1176,6 +1177,7 @@ fn poll_media_commands(
     session: Rc<android_media_session::AndroidMediaSession>,
     receiver: Receiver<android_media_session::MediaCommand>,
     focus_paused: Rc<std::cell::Cell<bool>>,
+    ducked_volume: Rc<std::cell::Cell<Option<f32>>>,
 ) {
     slint::Timer::single_shot(Duration::from_millis(100), move || {
         let mut changed = false;
@@ -1190,25 +1192,49 @@ fn poll_media_commands(
                 }
                 MediaCommand::Pause => {
                     focus_paused.set(false);
+                    if let Some(volume) = ducked_volume.take() {
+                        app.set_playback_volume(volume);
+                    }
                     changed |= app.pause().is_ok();
                 }
                 MediaCommand::Next => changed |= app.play_next().is_ok(),
                 MediaCommand::Previous => changed |= app.play_previous().is_ok(),
-                MediaCommand::FocusLoss
-                | MediaCommand::FocusLossTransient
-                | MediaCommand::FocusDuck => {
+                MediaCommand::FocusLoss => {
+                    if let Some(volume) = ducked_volume.take() {
+                        app.set_playback_volume(volume);
+                    }
+                    focus_paused.set(false);
+                    changed |= app.pause().is_ok();
+                }
+                MediaCommand::FocusLossTransient => {
+                    if let Some(volume) = ducked_volume.take() {
+                        app.set_playback_volume(volume);
+                    }
                     if app.playback().is_playing() {
                         focus_paused.set(true);
                         changed |= app.pause().is_ok();
                     }
                 }
+                MediaCommand::FocusDuck => {
+                    if ducked_volume.get().is_none() {
+                        let volume = app.playback_volume();
+                        ducked_volume.set(Some(volume));
+                        app.set_playback_volume(volume * 0.2);
+                    }
+                }
                 MediaCommand::FocusGain => {
+                    if let Some(volume) = ducked_volume.take() {
+                        app.set_playback_volume(volume);
+                    }
                     if focus_paused.replace(false) {
                         changed |= app.resume().is_ok();
                     }
                 }
                 MediaCommand::Noisy => {
                     focus_paused.set(false);
+                    if let Some(volume) = ducked_volume.take() {
+                        app.set_playback_volume(volume);
+                    }
                     if app.playback().is_playing() {
                         changed |= app.pause().is_ok();
                     }
@@ -1220,7 +1246,7 @@ fn poll_media_commands(
                 sync_navigation(&window, &app.borrow());
             }
         }
-        poll_media_commands(window, app, session, receiver, focus_paused);
+        poll_media_commands(window, app, session, receiver, focus_paused, ducked_volume);
     });
 }
 

@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -60,6 +60,14 @@ impl std::fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+fn normalize_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 impl From<std::io::Error> for AudioError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
@@ -81,6 +89,7 @@ pub struct AudioEngine {
     _stream: OutputStream,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
     played_samples: Arc<AtomicU64>,
     drained: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -171,6 +180,7 @@ impl AudioEngine {
         let (mut producer, consumer) = RingBuffer::new(RING_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let decoded_frames = Arc::new(AtomicU64::new(0));
         let played_samples = Arc::new(AtomicU64::new(0));
 
@@ -182,6 +192,7 @@ impl AudioEngine {
             Arc::clone(&worker_finished),
             Arc::clone(&drained),
             Arc::clone(&played_samples),
+            Arc::clone(&volume),
         )?;
 
         stream.start()?;
@@ -215,6 +226,7 @@ impl AudioEngine {
             _stream: stream,
             stop,
             paused,
+            volume,
             played_samples,
             drained,
             worker: Some(worker),
@@ -228,6 +240,15 @@ impl AudioEngine {
     }
     pub fn resume(&self) {
         self.paused.store(false, Ordering::Release);
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.volume
+            .store(normalize_volume(volume).to_bits(), Ordering::Release);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Acquire))
     }
 
     pub fn stop(&mut self) {
@@ -322,6 +343,7 @@ fn create_output(
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
+    volume: Arc<AtomicU32>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     let host = cpal::default_host();
     let device = host
@@ -342,6 +364,7 @@ fn create_output(
             worker_finished,
             drained,
             played_samples,
+            Arc::clone(&volume),
         )?,
         SampleFormat::I16 => build_cpal_output::<i16>(
             &device,
@@ -351,6 +374,7 @@ fn create_output(
             worker_finished,
             drained,
             played_samples,
+            Arc::clone(&volume),
         )?,
         SampleFormat::U16 => build_cpal_output::<u16>(
             &device,
@@ -360,6 +384,7 @@ fn create_output(
             worker_finished,
             drained,
             played_samples,
+            volume,
         )?,
         format => return Err(AudioError::UnsupportedOutputFormat(format.to_string())),
     };
@@ -375,6 +400,7 @@ fn build_cpal_output<T>(
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
+    volume: Arc<AtomicU32>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
@@ -383,6 +409,7 @@ where
         .build_output_stream(
             config,
             move |output: &mut [T], _| {
+                let volume = f32::from_bits(volume.load(Ordering::Relaxed));
                 if paused.load(Ordering::Relaxed) {
                     for sample in output {
                         *sample = T::from_sample(0.0);
@@ -391,7 +418,7 @@ where
                     for sample in output {
                         match consumer.pop() {
                             Ok(value) => {
-                                *sample = T::from_sample(value);
+                                *sample = T::from_sample(value * volume);
                                 played_samples.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(_) => {
@@ -427,6 +454,7 @@ fn create_output(
     _worker_finished: Arc<AtomicBool>,
     _drained: Arc<AtomicBool>,
     _played_samples: Arc<AtomicU64>,
+    _volume: Arc<AtomicU32>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     Err(AudioError::NoOutputDevice)
 }
@@ -446,6 +474,7 @@ struct AndroidCallbackState {
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
+    volume: Arc<AtomicU32>,
     channels: usize,
 }
 
@@ -527,10 +556,11 @@ unsafe extern "C" fn android_audio_callback(
     if state.paused.load(Ordering::Relaxed) {
         output.fill(0.0);
     } else {
+        let volume = f32::from_bits(state.volume.load(Ordering::Relaxed));
         for sample in output {
             match state.consumer.pop() {
                 Ok(value) => {
-                    *sample = value;
+                    *sample = value * volume;
                     state.played_samples.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(_) => {
@@ -552,6 +582,7 @@ fn create_output(
     worker_finished: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
+    volume: Arc<AtomicU32>,
 ) -> Result<(OutputStream, u32, u16), AudioError> {
     const AAUDIO_OK: i32 = 0;
     let mut builder = std::ptr::null_mut();
@@ -567,6 +598,7 @@ fn create_output(
         worker_finished,
         drained,
         played_samples,
+        volume,
         channels: 2,
     });
     let callback_ptr = Box::into_raw(callback_state);
@@ -743,6 +775,15 @@ mod tests {
         assert_eq!(EngineState::Playing, EngineState::Playing);
         assert_ne!(EngineState::Playing, EngineState::Paused);
         assert_ne!(EngineState::Stopped, EngineState::Ended);
+    }
+
+    #[test]
+    fn output_volume_is_finite_and_clamped() {
+        assert_eq!(normalize_volume(-1.0), 0.0);
+        assert_eq!(normalize_volume(0.25), 0.25);
+        assert_eq!(normalize_volume(2.0), 1.0);
+        assert_eq!(normalize_volume(f32::NAN), 1.0);
+        assert_eq!(normalize_volume(f32::INFINITY), 1.0);
     }
 
     #[test]
