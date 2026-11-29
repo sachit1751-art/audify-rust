@@ -650,6 +650,23 @@ mod tests {
     }
 
     #[test]
+    fn favorites_route_exposes_persisted_likes_and_returns_to_library() {
+        let mut app = runtime();
+        let track_id = TrackId("local:one".into());
+        app.toggle_favorite(&track_id, 500).unwrap();
+        app.select_tab(AppTab::Library);
+        app.open_route(AppRoute::Favorites);
+        let state = app.view_state().unwrap();
+        assert_eq!(state.favorites.len(), 1);
+        assert_eq!(state.favorites[0].id, track_id);
+        assert_eq!(app.back(), BackAction::RoutePopped);
+        assert_eq!(
+            app.view_state().unwrap().destination,
+            AppDestination::Tab(AppTab::Library)
+        );
+    }
+
+    #[test]
     fn smart_playlist_rules_persist_pause_and_evaluate_against_local_library_signals() {
         let app = runtime();
         let id = TrackId("local:one".into());

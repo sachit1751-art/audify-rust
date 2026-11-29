@@ -25,6 +25,7 @@ pub enum AppRoute {
     Equalizer,
     Replay,
     History,
+    Favorites,
     Discord,
     Spotify,
     Downloads,

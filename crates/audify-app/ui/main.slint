@@ -171,6 +171,7 @@ export component MainWindow inherits Window {
     in-out property <[TrackRow]> search-results: [];
     in-out property <[TrackRow]> recent-items: [];
     in-out property <[TrackRow]> history-items: [];
+    in-out property <[TrackRow]> favorites-items: [];
     in-out property <[ProviderRow]> provider-items: [];
     in-out property <[TrackRow]> queue-items: [];
     in-out property <[LyricRow]> lyric-items: [];
@@ -205,6 +206,7 @@ export component MainWindow inherits Window {
     callback tab-selected(string);
     callback search-clicked();
     callback history-clicked();
+    callback favorites-clicked();
     callback back-clicked();
     callback player-expand-clicked();
     callback play-clicked();
@@ -335,6 +337,7 @@ export component MainWindow inherits Window {
                     }
                     if root.scan-status != "" : Text { text: root.scan-status; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
                     Text { text: "Playlists"; color: root.app-text; font-size: 17px; font-weight: 650; }
+                    Button { text: "Liked music"; clicked => { root.favorites-clicked(); } }
                     HorizontalBox {
                         spacing: 6px;
                         LineEdit {
@@ -611,6 +614,32 @@ export component MainWindow inherits Window {
                                 Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
                             }
                             Button { text: "Play"; clicked => { root.track-selected(track.id); } }
+                        }
+                    }
+                }
+                if root.current-route == "Favorites" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: "Liked music"; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.favorites-items.length == 0 : Text {
+                        text: "Tracks you like will appear here.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    for track in root.favorites-items : Rectangle {
+                        height: 58px;
+                        background: root.app-surface;
+                        border-radius: 9px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            }
+                            Button { text: "Play"; clicked => { root.track-selected(track.id); } }
+                            Button { text: "Unlike"; clicked => { root.favorite-clicked(track.id); } }
                         }
                     }
                 }

@@ -63,6 +63,15 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_favorites_clicked(move || {
+        app.borrow_mut().open_route(AppRoute::Favorites);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_open_smart_playlists(move || {
         app.borrow_mut().open_route(AppRoute::SmartPlaylists);
         if let Some(window) = weak.upgrade() {
@@ -518,6 +527,7 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         .map(|(track, _)| track.clone())
         .collect::<Vec<_>>();
     window.set_history_items(track_rows(&history_tracks, &state.favorites));
+    window.set_favorites_items(track_rows(&state.favorites, &state.favorites));
     let smart_playlist_rows = state
         .smart_playlists
         .iter()
@@ -651,6 +661,7 @@ fn route_label(route: &AppRoute) -> String {
         AppRoute::Equalizer => "Equalizer".into(),
         AppRoute::Replay => "Replay".into(),
         AppRoute::History => "History".into(),
+        AppRoute::Favorites => "Favorites".into(),
         AppRoute::Discord => "Discord".into(),
         AppRoute::Spotify => "Spotify".into(),
         AppRoute::Downloads => "Downloads".into(),

@@ -17,7 +17,7 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 76 unit tests across current crates after the 2026-11-29 smart-playlist work | Partial coverage only |
+| Rust tests | — | 77 unit tests across current crates after the 2026-11-29 favorites work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -34,7 +34,7 @@ Reference roots:
 |---|---|---|
 | Home, editorial shelves, mixes, recent/history, discovery | `sharedUi/.../ui/screens/` | Partial; basic recent list only |
 | Explore, search, paging, source discovery | `sharedUi/.../ui/screens/` and core search/source packages | Partial; local search only |
-| Library, albums, artists, playlists, folders, sorting, pinning | `sharedUi/.../ui/screens/`, `core/.../ui/screens/` | Partial; Rust Slint Library exposes local tracks, playlist create/open/rename/confirmed delete, add-to-active-playlist, occurrence-aware removal/reorder; album/artist browsing, folders, sorting, pinning and original shelf layout remain open |
+| Library, albums, artists, playlists, folders, sorting, pinning | `sharedUi/.../ui/screens/`, `core/.../ui/screens/` | Partial; Rust Slint exposes local tracks, a liked-music screen, playlist create/open/rename/confirmed delete, add-to-active-playlist, occurrence-aware removal/reorder; album/artist browsing, folders, sorting, pinning and original shelf layout remain open |
 | Full player, mini-player, landscape player, queue editing | `sharedUi/.../ui/player/` | Partial; basic transport controls and queue listing |
 | Synchronized lyrics, provider selection, offset/speed, share, translation and presentation | `sharedUi/.../ui/player/`, `core/.../data/lyrics/` | Partial; timeline model and basic text view |
 | Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
@@ -47,7 +47,7 @@ Reference roots:
 | TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Not migrated |
 | Watch onboarding, now playing, catalogue and settings | `platforms/wearos/.../wear/ui/` | Not migrated |
 
-The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, Search, History, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
+The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, Search, History, Favorites, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
 
 ## Playback and audio
 
@@ -135,3 +135,9 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added a one-time importer for the original `audify_smart_playlists.xml` SharedPreferences payload. Rust serialization uses the original camelCase field names and uppercase sort enum values.
 - Added `AppRuntime` persistence, pause/delete, evaluation, and view-state integration. Added a basic Slint screen to create a liked-tracks rule, open its generated tracks, pause/resume, and confirm deletion.
 - Validation: `cargo fmt --all`, `cargo test --workspace --offline` (76 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. Android workspace checks also pass for `aarch64-linux-android` and `x86_64-linux-android`. The current runtime does not yet have reliable per-track added timestamps or all provider artist aliases, so imported added-date/artist rules are not yet fully evaluable; the full legacy editor, recommendations, and account synchronization remain incomplete.
+
+### 2026-11-29 — Favorites screen
+
+- Added a Library entry to a dedicated Favorites route in Slint. The screen lists persisted liked tracks with play and unlike actions; changes continue to flow through the Rust runtime and SQLite store.
+- Added route/back-stack coverage for Favorites.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (77 tests), and `git diff --check` passed. Full artwork, original row gestures, sorting, and accessibility parity remain open.
