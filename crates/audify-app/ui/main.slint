@@ -34,6 +34,16 @@ export struct DownloadRow {
     details: string,
 }
 
+export struct QueueRow {
+    occurrence-id: string,
+    title: string,
+    artist: string,
+    duration: string,
+    is-current: bool,
+    can-move-up: bool,
+    can-move-down: bool,
+}
+
 export struct SmartPlaylistRow {
     id: string,
     title: string,
@@ -199,6 +209,7 @@ export component MainWindow inherits Window {
     in-out property <[TrackRow]> favorites-items: [];
     in-out property <[ProviderRow]> provider-items: [];
     in-out property <[TrackRow]> queue-items: [];
+    in-out property <[QueueRow]> queue-rows: [];
     in-out property <[LyricRow]> lyric-items: [];
     in-out property <[PlaylistRow]> playlist-items: [];
     in-out property <[DownloadRow]> download-items: [];
@@ -261,6 +272,9 @@ export component MainWindow inherits Window {
     callback repeat-clicked();
     callback shuffle-clicked();
     callback queue-clicked();
+    callback queue-play(string);
+    callback queue-remove(string);
+    callback queue-move(string, int);
     callback lyrics-clicked();
     callback create-playlist(string);
     callback rename-playlist(int, string);
@@ -1054,21 +1068,40 @@ export component MainWindow inherits Window {
                 if root.current-route == "Queue" : VerticalBox {
                     spacing: 8px;
                     Text { text: "Up next"; color: root.app-text; font-size: 20px; font-weight: 700; }
-                    if root.queue-items.length == 0 : Text { text: "Your queue is empty."; color: root.app-muted-text; font-size: 13px; }
-                    for track in root.queue-items : Rectangle {
-                        height: 54px;
+                    if root.queue-rows.length == 0 : Text { text: "Your queue is empty."; color: root.app-muted-text; font-size: 13px; }
+                    for entry in root.queue-rows : Rectangle {
+                        height: 82px;
                         background: root.app-surface;
                         border-radius: 10px;
-                        HorizontalBox {
+                        VerticalBox {
                             padding: 8px;
-                            spacing: 10px;
-                            VerticalBox {
-                                vertical-stretch: 1;
-                                alignment: center;
-                                Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
-                                Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            spacing: 4px;
+                            HorizontalBox {
+                                spacing: 8px;
+                                Text {
+                                    text: (entry.is-current ? "NOW PLAYING · " : "") + entry.title;
+                                    color: entry.is-current ? root.app-accent : root.app-text;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Text { text: entry.duration; color: root.app-muted-text; font-size: 10px; vertical-alignment: center; }
                             }
-                            Text { text: track.duration; color: root.app-muted-text; font-size: 11px; vertical-alignment: center; }
+                            HorizontalBox {
+                                alignment: end;
+                                spacing: 5px;
+                                Text { text: entry.artist; color: root.app-muted-text; font-size: 10px; overflow: elide; horizontal-stretch: 1; }
+                            }
+                            HorizontalBox {
+                                alignment: end;
+                                spacing: 5px;
+                                Button { text: "Play"; clicked => { root.queue-play(entry.occurrence-id); } }
+                                Button { text: "↑"; enabled: entry.can-move-up; clicked => { root.queue-move(entry.occurrence-id, -1); } }
+                                Button { text: "↓"; enabled: entry.can-move-down; clicked => { root.queue-move(entry.occurrence-id, 1); } }
+                                Button { text: "Remove"; clicked => { root.queue-remove(entry.occurrence-id); } }
+                            }
                         }
                     }
                 }

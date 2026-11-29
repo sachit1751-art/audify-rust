@@ -608,6 +608,69 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_queue_play(move |occurrence_id| {
+        let result = occurrence_id
+            .parse::<u64>()
+            .map_err(|_| "Invalid queue occurrence".to_owned())
+            .and_then(|id| {
+                app.borrow_mut()
+                    .play_queue_occurrence(id)
+                    .map_err(|error| format!("Could not play queue item: {error:?}"))
+            });
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(()) => window.set_scan_status("Playing selected queue item.".into()),
+                Err(message) => window.set_scan_status(message.into()),
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_queue_remove(move |occurrence_id| {
+        let result = occurrence_id
+            .parse::<u64>()
+            .map_err(|_| "Invalid queue occurrence".to_owned())
+            .and_then(|id| {
+                app.borrow_mut()
+                    .remove_queue_occurrence(id)
+                    .map_err(|error| format!("Could not remove queue item: {error:?}"))
+            });
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(true) => window.set_scan_status("Queue item removed.".into()),
+                Ok(false) => window.set_scan_status("Queue item was already removed.".into()),
+                Err(message) => window.set_scan_status(message.into()),
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_queue_move(move |occurrence_id, offset| {
+        let result = occurrence_id
+            .parse::<u64>()
+            .map_err(|_| "Invalid queue occurrence".to_owned())
+            .and_then(|id| {
+                app.borrow_mut()
+                    .move_queue_occurrence(id, offset)
+                    .map_err(|error| format!("Could not reorder queue: {error:?}"))
+            });
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(true) => window.set_scan_status("Queue order updated.".into()),
+                Ok(false) => window
+                    .set_scan_status("Queue item cannot move farther in that direction.".into()),
+                Err(message) => window.set_scan_status(message.into()),
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_lyrics_clicked(move || {
         app.borrow_mut().open_route(AppRoute::Lyrics);
         if let Some(window) = weak.upgrade() {
@@ -988,12 +1051,21 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         })
         .collect::<Vec<_>>();
     window.set_provider_items(ModelRc::new(VecModel::from(providers)));
-    let queue_tracks = state
+    let queue_rows = state
         .queue
         .iter()
-        .map(|entry| entry.track.clone())
+        .enumerate()
+        .map(|(index, entry)| QueueRow {
+            occurrence_id: SharedString::from(entry.occurrence_id.to_string()),
+            title: SharedString::from(entry.track.title.as_str()),
+            artist: SharedString::from(entry.track.artist.as_str()),
+            duration: SharedString::from(format_duration(entry.track.duration_ms)),
+            is_current: state.current_occurrence_id == Some(entry.occurrence_id),
+            can_move_up: index > 0,
+            can_move_down: index + 1 < state.queue.len(),
+        })
         .collect::<Vec<_>>();
-    window.set_queue_items(track_rows(&queue_tracks, &state.favorites));
+    window.set_queue_rows(ModelRc::new(VecModel::from(queue_rows)));
     let lyric_rows = state
         .lyrics
         .iter()

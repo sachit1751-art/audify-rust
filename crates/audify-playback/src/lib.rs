@@ -277,6 +277,18 @@ impl PlaybackSession {
         }
         removed
     }
+
+    /// Reorders by queue occurrence identity, preserving the selected occurrence.
+    /// A manual edit becomes the order restored when shuffle is later disabled.
+    pub fn reorder(&mut self, order: &[u64]) -> bool {
+        if !self.queue.reorder(order) {
+            return false;
+        }
+        if self.shuffle_enabled {
+            self.unshuffled_order = Some(order.to_vec());
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +345,29 @@ mod tests {
         assert!(session.remove(occurrence));
         assert!(session.queue().entries().is_empty());
         assert!(!session.remove(occurrence));
+    }
+
+    #[test]
+    fn manual_reorder_preserves_current_occurrence_and_shuffle_restore_order() {
+        let mut session = PlaybackSession::default();
+        let first = session.enqueue_local(track("local:a", "A"), "a.wav");
+        let second = session.enqueue_local(track("local:b", "B"), "b.wav");
+        let third = session.enqueue_local(track("local:c", "C"), "c.wav");
+        assert!(session.queue.select(second));
+        session.set_shuffle(true, 77);
+        let order = vec![third, second, first];
+        assert!(session.reorder(&order));
+        assert_eq!(session.queue().current().unwrap().occurrence_id, second);
+        session.set_shuffle(false, 0);
+        assert_eq!(
+            session
+                .queue()
+                .entries()
+                .iter()
+                .map(|entry| entry.occurrence_id)
+                .collect::<Vec<_>>(),
+            order
+        );
     }
 
     #[test]

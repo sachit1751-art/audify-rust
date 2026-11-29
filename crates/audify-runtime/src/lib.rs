@@ -57,6 +57,7 @@ pub struct AppViewState {
     pub smart_playlists: Vec<SmartPlaylistDefinition>,
     pub downloads: Vec<DownloadRecord>,
     pub queue: Vec<QueueEntry>,
+    pub current_occurrence_id: Option<u64>,
     pub current_track: Option<Track>,
     pub is_playing: bool,
     pub position_ms: u64,
@@ -497,6 +498,50 @@ impl AppRuntime {
         Ok(occurrence)
     }
 
+    pub fn play_queue_occurrence(&mut self, occurrence_id: u64) -> RuntimeResult<()> {
+        self.playback.play_occurrence(occurrence_id)?;
+        self.record_current_play()?;
+        Ok(())
+    }
+
+    pub fn remove_queue_occurrence(&mut self, occurrence_id: u64) -> RuntimeResult<bool> {
+        let removed = self.playback.remove(occurrence_id);
+        if removed {
+            self.restored_track_id = self.playback.current_track().map(|track| track.id.clone());
+            self.restored_position_ms = 0;
+            self.persist_playback_state()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn move_queue_occurrence(
+        &mut self,
+        occurrence_id: u64,
+        offset: i32,
+    ) -> RuntimeResult<bool> {
+        let mut order = self
+            .playback
+            .queue()
+            .entries()
+            .iter()
+            .map(|entry| entry.occurrence_id)
+            .collect::<Vec<_>>();
+        let Some(index) = order.iter().position(|id| *id == occurrence_id) else {
+            return Ok(false);
+        };
+        let target = index as i64 + i64::from(offset);
+        if target < 0 || target >= order.len() as i64 || target == index as i64 {
+            return Ok(false);
+        }
+        let id = order.remove(index);
+        order.insert(target as usize, id);
+        if !self.playback.reorder(&order) {
+            return Ok(false);
+        }
+        self.persist_playback_state()?;
+        Ok(true)
+    }
+
     pub fn handle_track_ended(&mut self) -> RuntimeResult<Option<u64>> {
         let occurrence = self.playback.handle_track_ended()?;
         if occurrence.is_some() {
@@ -551,6 +596,11 @@ impl AppRuntime {
             smart_playlists: self.database.load_smart_playlists()?,
             downloads: self.database.list_downloads()?,
             queue: self.playback.queue().entries().to_vec(),
+            current_occurrence_id: self
+                .playback
+                .queue()
+                .current()
+                .map(|entry| entry.occurrence_id),
             current_track,
             is_playing: self.playback.is_playing(),
             position_ms,
@@ -1186,5 +1236,38 @@ mod tests {
             .unwrap();
         assert!(app.play_downloaded_track(&track.id).is_err());
         assert!(app.view_state().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn queue_manager_moves_and_removes_exact_occurrences() {
+        let mut app = runtime();
+        let first = track("local:first");
+        let duplicate = track("local:duplicate");
+        app.database().save_track(&first).unwrap();
+        app.database().save_track(&duplicate).unwrap();
+        let first_occurrence = app.enqueue_local(&first.id, "first.wav").unwrap();
+        let duplicate_one = app
+            .enqueue_local(&duplicate.id, "duplicate-one.wav")
+            .unwrap();
+        let duplicate_two = app
+            .enqueue_local(&duplicate.id, "duplicate-two.wav")
+            .unwrap();
+
+        assert!(app.move_queue_occurrence(duplicate_two, -1).unwrap());
+        assert_eq!(
+            app.view_state()
+                .unwrap()
+                .queue
+                .iter()
+                .map(|entry| entry.occurrence_id)
+                .collect::<Vec<_>>(),
+            vec![first_occurrence, duplicate_two, duplicate_one]
+        );
+        assert!(!app.move_queue_occurrence(first_occurrence, -1).unwrap());
+        assert!(app.remove_queue_occurrence(duplicate_two).unwrap());
+        assert!(!app.remove_queue_occurrence(duplicate_two).unwrap());
+        let state = app.view_state().unwrap();
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue[1].occurrence_id, duplicate_one);
     }
 }
