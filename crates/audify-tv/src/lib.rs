@@ -38,6 +38,55 @@ fn rows(tracks: &[Track]) -> ModelRc<TvTrackRow> {
     ))
 }
 
+fn collection_rows(tracks: &[Track], artists: bool) -> Vec<TvCollectionRow> {
+    use std::collections::BTreeMap;
+
+    if artists {
+        let mut groups = BTreeMap::<String, (String, usize)>::new();
+        for track in tracks {
+            let name = track.artist.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let entry = groups
+                .entry(name.to_lowercase())
+                .or_insert_with(|| (name.to_owned(), 0));
+            entry.1 += 1;
+        }
+        return groups
+            .into_values()
+            .map(|(name, count)| TvCollectionRow {
+                id: name.clone().into(),
+                title: name.into(),
+                subtitle: "Artist".into(),
+                count: format!("{count} tracks").into(),
+            })
+            .collect();
+    }
+
+    let mut groups = BTreeMap::<(String, String), (String, String, usize)>::new();
+    for track in tracks {
+        let album = track.album.as_deref().unwrap_or_default().trim();
+        let artist = track.artist.trim();
+        if album.is_empty() {
+            continue;
+        }
+        let entry = groups
+            .entry((album.to_lowercase(), artist.to_lowercase()))
+            .or_insert_with(|| (album.to_owned(), artist.to_owned(), 0));
+        entry.2 += 1;
+    }
+    groups
+        .into_values()
+        .map(|(album, artist, count)| TvCollectionRow {
+            id: album.clone().into(),
+            title: album.into(),
+            subtitle: artist.into(),
+            count: format!("{count} tracks").into(),
+        })
+        .collect()
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -61,6 +110,14 @@ fn stream_extension(mime_type: &str) -> &'static str {
 fn sync_tv(window: &TvWindow, app: &AppRuntime) {
     if let Ok(state) = app.view_state() {
         window.set_library_items(rows(&state.library));
+        window.set_artist_items(ModelRc::new(VecModel::from(collection_rows(
+            &state.library,
+            true,
+        ))));
+        window.set_album_items(ModelRc::new(VecModel::from(collection_rows(
+            &state.library,
+            false,
+        ))));
         window.set_current_title(state.current_track.as_ref().map_or_else(
             || SharedString::from("Nothing playing"),
             |track| track.title.clone().into(),
@@ -105,6 +162,40 @@ fn run_tv(
         if let Some(window) = weak.upgrade() {
             window.set_section(section);
             sync_tv(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_collection_selected(move |name, artist, is_artist| {
+        let tracks = app.borrow().view_state().map(|state| {
+            state
+                .library
+                .into_iter()
+                .filter(|track| {
+                    if is_artist {
+                        track.artist.eq_ignore_ascii_case(name.as_str())
+                    } else {
+                        track.album.as_deref().is_some_and(|album| {
+                            album.eq_ignore_ascii_case(name.as_str())
+                                && track.artist.eq_ignore_ascii_case(artist.as_str())
+                        })
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        if let Some(window) = weak.upgrade() {
+            match tracks {
+                Ok(tracks) => {
+                    window.set_collection_title(name.clone());
+                    window.set_collection_track_items(rows(&tracks));
+                    window.set_section("CollectionDetail".into());
+                    window.set_status(format!("{} tracks", tracks.len()).into());
+                }
+                Err(error) => {
+                    window.set_status(format!("Could not open collection: {error:?}").into())
+                }
+            }
         }
     });
 
@@ -578,5 +669,85 @@ mod tests {
             artwork_url: None,
         };
         assert_eq!(to_row(&track).album.as_str(), "");
+    }
+
+    #[test]
+    fn tv_artist_collections_group_case_insensitively_and_ignore_blank_names() {
+        let tracks = vec![
+            Track {
+                id: TrackId("one".into()),
+                title: "One".into(),
+                artist: "Artist A".into(),
+                album: Some("X".into()),
+                duration_ms: None,
+                artwork_url: None,
+            },
+            Track {
+                id: TrackId("two".into()),
+                title: "Two".into(),
+                artist: "artist a".into(),
+                album: Some("Y".into()),
+                duration_ms: None,
+                artwork_url: None,
+            },
+            Track {
+                id: TrackId("three".into()),
+                title: "Three".into(),
+                artist: " ".into(),
+                album: None,
+                duration_ms: None,
+                artwork_url: None,
+            },
+        ];
+        let artists = collection_rows(&tracks, true);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].title.as_str(), "Artist A");
+        assert_eq!(artists[0].count.as_str(), "2 tracks");
+    }
+
+    #[test]
+    fn tv_album_collections_keep_same_title_from_different_artists_separate() {
+        let tracks = vec![
+            Track {
+                id: TrackId("one".into()),
+                title: "One".into(),
+                artist: "Artist A".into(),
+                album: Some("Greatest Hits".into()),
+                duration_ms: None,
+                artwork_url: None,
+            },
+            Track {
+                id: TrackId("two".into()),
+                title: "Two".into(),
+                artist: "Artist A".into(),
+                album: Some("greatest hits".into()),
+                duration_ms: None,
+                artwork_url: None,
+            },
+            Track {
+                id: TrackId("three".into()),
+                title: "Three".into(),
+                artist: "Artist B".into(),
+                album: Some("Greatest Hits".into()),
+                duration_ms: None,
+                artwork_url: None,
+            },
+            Track {
+                id: TrackId("four".into()),
+                title: "Four".into(),
+                artist: "Artist B".into(),
+                album: None,
+                duration_ms: None,
+                artwork_url: None,
+            },
+        ];
+        let albums = collection_rows(&tracks, false);
+        assert_eq!(albums.len(), 2);
+        assert!(albums.iter().any(
+            |album| album.subtitle.as_str() == "Artist A" && album.count.as_str() == "2 tracks"
+        ));
+        assert!(albums.iter().any(
+            |album| album.subtitle.as_str() == "Artist B" && album.count.as_str() == "1 tracks"
+        ));
     }
 }

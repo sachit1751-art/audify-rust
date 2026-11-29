@@ -14,6 +14,13 @@ export struct TvQueueRow {
     current: bool,
 }
 
+export struct TvCollectionRow {
+    id: string,
+    title: string,
+    subtitle: string,
+    count: string,
+}
+
 export component TvWindow inherits Window {
     title: "Audify TV";
     width: 1280px;
@@ -25,6 +32,10 @@ export component TvWindow inherits Window {
     in-out property <[TvTrackRow]> search-items: [];
     in-out property <[TvTrackRow]> provider-items: [];
     in-out property <[TvQueueRow]> queue-items: [];
+    in-out property <[TvCollectionRow]> artist-items: [];
+    in-out property <[TvCollectionRow]> album-items: [];
+    in-out property <[TvTrackRow]> collection-track-items: [];
+    in-out property <string> collection-title: "";
     in-out property <string> search-query: "";
     in-out property <string> status: "";
     in-out property <string> current-title: "Nothing playing";
@@ -41,6 +52,7 @@ export component TvWindow inherits Window {
     callback provider-stream-selected(string);
     callback queue-item-selected(string);
     callback queue-item-removed(string);
+    callback collection-selected(string, string, bool);
     callback volume-adjusted(float);
     callback toggle-play();
     callback previous-clicked();
@@ -79,6 +91,8 @@ export component TvWindow inherits Window {
                     Button { text: "Home"; clicked => { root.section = "Home"; root.section-selected("Home"); } }
                     Button { text: "Explore"; clicked => { root.section = "Explore"; root.section-selected("Explore"); } }
                     Button { text: "Library"; clicked => { root.section = "Library"; root.section-selected("Library"); } }
+                    Button { text: "Artists"; clicked => { root.section = "Artists"; root.section-selected("Artists"); } }
+                    Button { text: "Albums"; clicked => { root.section = "Albums"; root.section-selected("Albums"); } }
                     Button { text: "Queue"; clicked => { root.section = "Queue"; root.section-selected("Queue"); } }
                     Button { text: "Search"; clicked => { root.section = "Search"; root.section-selected("Search"); } }
                     Rectangle { height: 18px; }
@@ -130,6 +144,54 @@ export component TvWindow inherits Window {
                             VerticalBox {
                                 spacing: 8px;
                                 for track[index] in root.library-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.local-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Artists" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Artists"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Artists represented in your local library"; color: #8c97a7; font-size: 16px; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for artist[index] in root.artist-items : Button {
+                                    text: artist.title + "     ·     " + artist.count;
+                                    clicked => { root.collection-selected(artist.id, "", true); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Albums" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Albums"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Albums represented in your local library"; color: #8c97a7; font-size: 16px; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for album[index] in root.album-items : Button {
+                                    text: album.title + "     ·     " + album.subtitle + "     ·     " + album.count;
+                                    clicked => { root.collection-selected(album.id, album.subtitle, false); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "CollectionDetail" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: root.collection-title; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        Text { text: "Select a track to play"; color: #8c97a7; font-size: 16px; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.collection-track-items : Button {
                                     text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
                                     clicked => { root.local-track-selected(track.id); }
                                 }
