@@ -6,6 +6,11 @@ pub use library::{MusicLibrary, MusicProvider, ProviderError, StreamVariant};
 pub use lyrics::{LyricLine, LyricWord, LyricsTimeline};
 mod queue;
 pub use queue::PlaybackQueue;
+mod smart_playlist;
+pub use smart_playlist::{
+    SmartPlaylistCandidate, SmartPlaylistDefinition, SmartPlaylistEngine, SmartPlaylistListening,
+    SmartPlaylistSort,
+};
 
 /// Stable media identity. Provider-specific identifiers remain namespaced.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

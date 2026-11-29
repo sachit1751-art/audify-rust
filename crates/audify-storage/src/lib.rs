@@ -1,4 +1,4 @@
-use audify_core::{MusicLibrary, Track, TrackId};
+use audify_core::{MusicLibrary, SmartPlaylistDefinition, SmartPlaylistEngine, Track, TrackId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
@@ -132,6 +132,81 @@ impl AudifyDatabase {
         Ok((settings, search))
     }
 
+    /// Imports the original SharedPreferences-backed smart playlist definitions
+    /// before the Rust UI starts using its SQLite-owned rules table.
+    pub fn import_android_smart_playlists(
+        &self,
+        internal_data_path: impl AsRef<Path>,
+    ) -> StorageResult<bool> {
+        let path = android_data_directory(internal_data_path.as_ref())
+            .join("shared_prefs")
+            .join("audify_smart_playlists.xml");
+        let xml = match std::fs::read_to_string(path) {
+            Ok(xml) => Some(xml),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        self.import_legacy_smart_playlists_preferences_xml(xml.as_deref())
+    }
+
+    pub fn import_legacy_smart_playlists_preferences_xml(
+        &self,
+        xml: Option<&str>,
+    ) -> StorageResult<bool> {
+        let Some(xml) = xml else { return Ok(false) };
+        let imported: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM rust_schema_meta WHERE key='smart_playlists_preferences_import'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if imported.as_deref() == Some("complete") {
+            return Ok(false);
+        }
+        let Some((_, raw)) = parse_android_shared_preferences(xml)
+            .into_iter()
+            .find(|(key, _)| key == "definitions_v1")
+        else {
+            return Ok(false);
+        };
+        let definitions: Vec<SmartPlaylistDefinition> = serde_json::from_str(&raw)
+            .map_err(|_| StorageError::InvalidValue("legacy smart playlist rules are malformed"))?;
+        if definitions.len() > SmartPlaylistEngine::MAX_PLAYLISTS
+            || definitions
+                .iter()
+                .any(|definition| SmartPlaylistEngine::validate(definition).is_err())
+            || definitions
+                .iter()
+                .map(|definition| &definition.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != definitions.len()
+        {
+            return Err(StorageError::InvalidValue(
+                "legacy smart playlist rules are invalid",
+            ));
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        for definition in definitions {
+            let serialized = serde_json::to_string(&definition).map_err(|_| {
+                StorageError::InvalidValue("could not serialize legacy smart playlist")
+            })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO rust_smart_playlists(id,definition_json,updated_at_ms) VALUES(?1,?2,unixepoch('subsec')*1000)",
+                params![definition.id, serialized],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO rust_schema_meta(key,value) VALUES('smart_playlists_preferences_import','complete')
+             ON CONFLICT(key) DO UPDATE SET value='complete'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn migrate(&self) -> StorageResult<()> {
         self.connection.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -208,6 +283,11 @@ impl AudifyDatabase {
                  PRIMARY KEY(playlist_id, position)
              );
              CREATE INDEX IF NOT EXISTS rust_playlist_track_ids ON rust_playlist_tracks(playlist_id, track_id);
+             CREATE TABLE IF NOT EXISTS rust_smart_playlists (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 definition_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS rust_search_history (
                  id TEXT PRIMARY KEY NOT NULL,
                  title TEXT NOT NULL,
@@ -653,6 +733,62 @@ impl AudifyDatabase {
                 Err(error) => Some(Err(error)),
             })
             .collect()
+    }
+
+    pub fn save_smart_playlist(&self, definition: &SmartPlaylistDefinition) -> StorageResult<()> {
+        SmartPlaylistEngine::validate(definition)
+            .map_err(|_| StorageError::InvalidValue("invalid smart playlist definition"))?;
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rust_smart_playlists WHERE id=?1)",
+            [&definition.id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let count: i64 = self.connection.query_row(
+                "SELECT COUNT(*) FROM rust_smart_playlists",
+                [],
+                |row| row.get(0),
+            )?;
+            if count >= SmartPlaylistEngine::MAX_PLAYLISTS as i64 {
+                return Err(StorageError::InvalidValue("smart playlist limit reached"));
+            }
+        }
+        let serialized = serde_json::to_string(definition)
+            .map_err(|_| StorageError::InvalidValue("could not serialize smart playlist"))?;
+        self.connection.execute(
+            "INSERT INTO rust_smart_playlists(id,definition_json,updated_at_ms) VALUES(?1,?2,unixepoch('subsec')*1000)
+             ON CONFLICT(id) DO UPDATE SET definition_json=excluded.definition_json,updated_at_ms=excluded.updated_at_ms",
+            params![definition.id, serialized],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_smart_playlists(&self) -> StorageResult<Vec<SmartPlaylistDefinition>> {
+        let mut statement = self.connection.prepare(
+            "SELECT definition_json FROM rust_smart_playlists ORDER BY updated_at_ms DESC,id",
+        )?;
+        let serialized = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        serialized
+            .into_iter()
+            .map(|value| {
+                let definition: SmartPlaylistDefinition =
+                    serde_json::from_str(&value).map_err(|_| {
+                        StorageError::InvalidValue("stored smart playlist is malformed")
+                    })?;
+                SmartPlaylistEngine::validate(&definition)
+                    .map_err(|_| StorageError::InvalidValue("stored smart playlist is invalid"))?;
+                Ok(definition)
+            })
+            .collect()
+    }
+
+    pub fn delete_smart_playlist(&self, id: &str) -> StorageResult<bool> {
+        let deleted = self
+            .connection
+            .execute("DELETE FROM rust_smart_playlists WHERE id=?1", [id])?;
+        Ok(deleted > 0)
     }
 
     pub fn set_favorite(
@@ -1267,6 +1403,65 @@ mod tests {
         assert!(!db.move_playlist_track(id, 0, 0).unwrap());
         assert!(!db.move_playlist_track(id, 1, 0).unwrap());
         assert_eq!(db.load_playlist(id).unwrap().unwrap().name, "Road trip");
+    }
+
+    #[test]
+    fn smart_playlist_rules_round_trip_independently_from_regular_playlists() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let definition = SmartPlaylistDefinition {
+            id: "liked-recent".into(),
+            title: "Liked recently".into(),
+            liked_only: true,
+            added_within_days: Some(30),
+            included_song_ids: vec!["local:track-1".into()],
+            ..SmartPlaylistDefinition::default()
+        };
+        db.save_smart_playlist(&definition).unwrap();
+        assert_eq!(db.load_smart_playlists().unwrap(), vec![definition]);
+        assert!(db.delete_smart_playlist("liked-recent").unwrap());
+        assert!(db.load_smart_playlists().unwrap().is_empty());
+        assert!(!db.delete_smart_playlist("missing").unwrap());
+        assert!(db.list_playlists().unwrap().is_empty());
+    }
+
+    #[test]
+    fn smart_playlist_storage_rejects_invalid_rules() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let definition = SmartPlaylistDefinition {
+            id: "empty".into(),
+            title: "No rules".into(),
+            ..SmartPlaylistDefinition::default()
+        };
+        assert!(matches!(
+            db.save_smart_playlist(&definition),
+            Err(StorageError::InvalidValue(
+                "invalid smart playlist definition"
+            ))
+        ));
+    }
+
+    #[test]
+    fn legacy_smart_playlist_preferences_import_once_with_original_json_field_names() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let xml = r#"<map><string name="definitions_v1">[{&quot;id&quot;:&quot;liked-mix&quot;,&quot;title&quot;:&quot;Liked Mix&quot;,&quot;likedOnly&quot;:true,&quot;sortBy&quot;:&quot;MOST_PLAYED&quot;,&quot;maxTracks&quot;:25,&quot;includedSongIds&quot;:[&quot;yt:one&quot;]}]</string></map>"#;
+        assert!(
+            db.import_legacy_smart_playlists_preferences_xml(Some(xml))
+                .unwrap()
+        );
+        let imported = db.load_smart_playlists().unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].id, "liked-mix");
+        assert!(imported[0].liked_only);
+        assert_eq!(
+            imported[0].sort_by,
+            audify_core::SmartPlaylistSort::MostPlayed
+        );
+        assert_eq!(imported[0].max_tracks, 25);
+        assert_eq!(imported[0].included_song_ids, vec!["yt:one"]);
+        assert!(
+            !db.import_legacy_smart_playlists_preferences_xml(Some(xml))
+                .unwrap()
+        );
     }
 
     #[test]

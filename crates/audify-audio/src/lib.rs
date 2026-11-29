@@ -198,10 +198,9 @@ impl Drop for AudioEngine {
     }
 }
 
-fn open_decoder(
-    file: File,
-    path: &Path,
-) -> Result<(Box<dyn FormatReader>, Box<dyn Decoder>, u32, u32, usize), AudioError> {
+type DecoderBundle = (Box<dyn FormatReader>, Box<dyn Decoder>, u32, u32, usize);
+
+fn open_decoder(file: File, path: &Path) -> Result<DecoderBundle, AudioError> {
     let source = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|value| value.to_str()) {

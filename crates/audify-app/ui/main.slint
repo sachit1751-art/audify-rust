@@ -27,6 +27,13 @@ export struct PlaylistRow {
     track-count: int,
 }
 
+export struct SmartPlaylistRow {
+    id: string,
+    title: string,
+    paused: bool,
+    track-count: int,
+}
+
 component NavigationItem inherits Rectangle {
     in property <string> label;
     in property <string> glyph;
@@ -169,6 +176,12 @@ export component MainWindow inherits Window {
     in-out property <[LyricRow]> lyric-items: [];
     in-out property <[PlaylistRow]> playlist-items: [];
     in-out property <[TrackRow]> playlist-track-items: [];
+    in-out property <[SmartPlaylistRow]> smart-playlist-items: [];
+    in-out property <[TrackRow]> smart-playlist-track-items: [];
+    in-out property <string> smart-playlist-name: "";
+    in-out property <string> selected-smart-playlist-id: "";
+    in-out property <bool> show-delete-smart-playlist-confirmation: false;
+    in-out property <string> pending-delete-smart-playlist-id: "";
     in-out property <string> playlist-name: "";
     in-out property <int> selected-playlist-id: -1;
     in-out property <int> active-playlist-id: -1;
@@ -214,6 +227,11 @@ export component MainWindow inherits Window {
     callback open-playlist(int);
     callback remove-playlist-track(int, int);
     callback move-playlist-track(int, int, int);
+    callback open-smart-playlists();
+    callback create-smart-playlist(string);
+    callback open-smart-playlist(string);
+    callback toggle-smart-playlist(string, bool);
+    callback delete-smart-playlist(string);
 
     VerticalBox {
         padding: 0px;
@@ -527,6 +545,7 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                    Button { text: "Smart Playlists"; clicked => { root.open-smart-playlists(); } }
                 }
                 if root.current-route == "Search" : VerticalBox {
                     spacing: 10px;
@@ -582,6 +601,99 @@ export component MainWindow inherits Window {
                         height: 58px;
                         background: root.app-surface;
                         border-radius: 9px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            }
+                            Button { text: "Play"; clicked => { root.track-selected(track.id); } }
+                        }
+                    }
+                }
+                if root.current-route == "Smart Playlists" : VerticalBox {
+                    spacing: 10px;
+                    Text { text: "Your music, organized automatically"; color: root.app-muted-text; font-size: 13px; }
+                    HorizontalBox {
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.smart-playlist-name;
+                            placeholder-text: "New smart playlist name";
+                        }
+                        Button { text: "Create liked mix"; clicked => { root.create-smart-playlist(root.smart-playlist-name); } }
+                    }
+                    if root.smart-playlist-items.length == 0 : Text {
+                        text: "Create a rule-based mix from your liked tracks.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    for playlist in root.smart-playlist-items : Rectangle {
+                        height: 64px;
+                        background: root.app-surface;
+                        border-radius: 10px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 6px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: playlist.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: playlist.track-count + " tracks" + (playlist.paused ? " · Paused" : " · Auto-updating"); color: root.app-muted-text; font-size: 10px; }
+                            }
+                            Button { text: "Open"; clicked => { root.open-smart-playlist(playlist.id); } }
+                            Button { text: playlist.paused ? "Resume" : "Pause"; clicked => { root.toggle-smart-playlist(playlist.id, !playlist.paused); } }
+                            Button {
+                                text: "Delete";
+                                clicked => {
+                                    root.pending-delete-smart-playlist-id = playlist.id;
+                                    root.show-delete-smart-playlist-confirmation = true;
+                                }
+                            }
+                        }
+                    }
+                    if root.show-delete-smart-playlist-confirmation : Rectangle {
+                        height: 104px;
+                        background: root.app-selected-surface;
+                        border-radius: 12px;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 8px;
+                            Text { text: "Delete this smart playlist and its saved rules?"; color: root.app-text; font-size: 13px; }
+                            HorizontalBox {
+                                alignment: end;
+                                spacing: 8px;
+                                Button {
+                                    text: "Cancel";
+                                    clicked => { root.show-delete-smart-playlist-confirmation = false; root.pending-delete-smart-playlist-id = ""; }
+                                }
+                                Button {
+                                    text: "Delete playlist";
+                                    clicked => {
+                                        root.delete-smart-playlist(root.pending-delete-smart-playlist-id);
+                                        root.show-delete-smart-playlist-confirmation = false;
+                                        root.pending-delete-smart-playlist-id = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.current-route == "Smart Playlist" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: "Generated tracks"; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.smart-playlist-track-items.length == 0 : Text {
+                        text: "No tracks currently match this playlist's rules.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    for track in root.smart-playlist-track-items : Rectangle {
+                        height: 56px;
+                        background: root.app-surface;
+                        border-radius: 8px;
                         HorizontalBox {
                             padding: 8px;
                             spacing: 10px;

@@ -1,4 +1,4 @@
-use audify_core::{AppDestination, AppRoute, AppTab, Track, TrackId};
+use audify_core::{AppDestination, AppRoute, AppTab, SmartPlaylistDefinition, Track, TrackId};
 use audify_playback::RepeatMode;
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
@@ -58,6 +58,82 @@ fn run_ui(
         app.borrow_mut().open_route(AppRoute::History);
         if let Some(window) = weak.upgrade() {
             sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_open_smart_playlists(move || {
+        app.borrow_mut().open_route(AppRoute::SmartPlaylists);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_create_smart_playlist(move |name| {
+        let definition = SmartPlaylistDefinition {
+            id: format!("smart:{}", now_ms()),
+            title: name.to_string(),
+            liked_only: true,
+            ..SmartPlaylistDefinition::default()
+        };
+        let result = app.borrow().save_smart_playlist(&definition);
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(()) => window.set_smart_playlist_name("".into()),
+                Err(error) => window
+                    .set_scan_status(format!("Could not create smart playlist: {error:?}").into()),
+            }
+            app.borrow_mut().open_route(AppRoute::SmartPlaylists);
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_open_smart_playlist(move |id| {
+        app.borrow_mut().open_route(AppRoute::SmartPlaylistDetail {
+            playlist_id: id.to_string(),
+        });
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_toggle_smart_playlist(move |id, paused| {
+        let result = app.borrow().set_smart_playlist_paused(id.as_str(), paused);
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window
+                    .set_scan_status(format!("Could not update smart playlist: {error:?}").into());
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_delete_smart_playlist(move |id| {
+        let id = id.to_string();
+        let mut app = app.borrow_mut();
+        let is_open = matches!(
+            app.navigator().visible_route(),
+            Some(AppRoute::SmartPlaylistDetail { playlist_id }) if playlist_id == &id
+        );
+        let result = app.delete_smart_playlist(&id);
+        if is_open && result.as_ref().is_ok_and(|deleted| *deleted) {
+            app.back();
+        }
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window
+                    .set_scan_status(format!("Could not delete smart playlist: {error:?}").into());
+            }
+            sync_navigation(&window, &app);
         }
     });
 
@@ -197,10 +273,10 @@ fn run_ui(
         } else if app.playback().is_paused() {
             let _ = app.resume();
         }
-        if let Some(window) = weak.upgrade() {
-            if let Ok(state) = app.view_state() {
-                window.set_playing(state.is_playing);
-            }
+        if let Some(window) = weak.upgrade()
+            && let Ok(state) = app.view_state()
+        {
+            window.set_playing(state.is_playing);
         }
     });
 
@@ -442,6 +518,31 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         .map(|(track, _)| track.clone())
         .collect::<Vec<_>>();
     window.set_history_items(track_rows(&history_tracks, &state.favorites));
+    let smart_playlist_rows = state
+        .smart_playlists
+        .iter()
+        .map(|playlist| SmartPlaylistRow {
+            id: SharedString::from(playlist.id.as_str()),
+            title: SharedString::from(playlist.title.as_str()),
+            paused: playlist.paused,
+            track_count: runtime
+                .evaluate_smart_playlist(&playlist.id, now_ms() / 1000)
+                .map_or(0, |tracks| tracks.len() as i32),
+        })
+        .collect::<Vec<_>>();
+    window.set_smart_playlist_items(ModelRc::new(VecModel::from(smart_playlist_rows)));
+    let selected_smart_playlist_id = match &state.destination {
+        AppDestination::Route(entry) => match &entry.route {
+            AppRoute::SmartPlaylistDetail { playlist_id } => Some(playlist_id.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    window.set_selected_smart_playlist_id(selected_smart_playlist_id.unwrap_or_default().into());
+    let smart_playlist_tracks = selected_smart_playlist_id
+        .and_then(|id| runtime.evaluate_smart_playlist(id, now_ms() / 1000).ok())
+        .unwrap_or_default();
+    window.set_smart_playlist_track_items(track_rows(&smart_playlist_tracks, &state.favorites));
     let providers = state
         .providers
         .iter()
@@ -583,6 +684,9 @@ fn android_main(app: slint::android::AndroidApp) {
     };
     if let Err(error) = database.import_android_shared_preferences(&internal_data_path) {
         eprintln!("Audify: legacy preferences import failed: {error:?}");
+    }
+    if let Err(error) = database.import_android_smart_playlists(&internal_data_path) {
+        eprintln!("Audify: legacy smart playlist import failed: {error:?}");
     }
     slint::android::init(app.clone()).expect("failed to initialize Slint Android backend");
     run_ui(Some(database), Some(app)).expect("Audify Rust UI failed");

@@ -13,11 +13,11 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Area | Legacy source inventory | Rust inventory | Status |
 |---|---:|---:|---|
 | Android app module | 4 Kotlin/Java files under `app/src/main/java` | Rust app crate | Partial |
-| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 14 Rust source files across 7 crates | Incomplete |
+| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 15 Rust source files across 7 crates | Incomplete |
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 68 unit tests across current crates after the 2026-11-29 history and playlist work | Partial coverage only |
+| Rust tests | — | 76 unit tests across current crates after the 2026-11-29 smart-playlist work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -40,14 +40,14 @@ Reference roots:
 | Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
 | Settings categories, settings search, controls and dialogs | `core/.../ui/screens/SettingsSheet.kt` | Not migrated |
 | Account, scrobbling, profile, Discord, Spotify auth | `core/.../ui/screens/` and `core/.../auth/` | Not migrated |
-| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Partial history screen: Home entry, recent-first local 500-item list, and play action; remote account history, loading/retry/error states, long-press actions, and swipe-to-queue remain open; other listed features not migrated |
+| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Partial: local history screen (Home entry, recent-first local 500-item list, play action); smart-playlist rule engine, SQLite persistence, legacy SharedPreferences import, and basic liked-only create/open/pause/confirmed-delete UI. Remote account history, history retry/error/long-press/swipe actions, full smart-playlist editor/artist/date filters/recommendations/account sync, and the other listed features remain open |
 | Listen Together rooms, invites, members and host controls | `core/.../ui/screens/ListenTogether*` | Route/model only; no functional UI or service |
 | Onboarding, permissions, update and feedback flows | `core/.../ui/` and `core/.../data/` | Not migrated |
 | Design system, themes, typography, artwork, motion, accessibility, localization | `sharedUi/.../ui/components/`, `theme/`, `graphics/`, `motion/` | Not migrated |
 | TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Not migrated |
 | Watch onboarding, now playing, catalogue and settings | `platforms/wearos/.../wear/ui/` | Not migrated |
 
-The current Slint UI in `crates/audify-app/ui/main.slint` exposes only Home, Explore, Library, Search, Now Playing, Queue and Lyrics surfaces. Its Rust callback wiring in `crates/audify-app/src/lib.rs` covers a small subset of the original app's interactions. Route labels in Rust are not evidence that the corresponding screen exists.
+The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, Search, History, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
 
 ## Playback and audio
 
@@ -81,7 +81,7 @@ Reference roots: `core/app/src/main/java/com/music/audify/data/`, `auth/`, `sour
 | SMB, WebDAV, remote libraries and sync | Not migrated |
 | Last.fm/ListenBrainz scrobbling and Discord presence | Not migrated |
 | Artwork, Canvas, metadata, credits and caches | Not migrated |
-| Backups, listening statistics, smart discovery and recommendations | Not migrated |
+| Backups, listening statistics, smart discovery and recommendations | Partial smart-playlist engine and local rule persistence; full statistics aggregation, recommendation ranking, backup integration, and account sync not migrated |
 | OTA update checks, verification and installation handoff | Not migrated |
 
 ## Device and companion integrations
@@ -127,3 +127,11 @@ Do not remove legacy source until the relevant feature group passes this definit
 - The screen renders the persisted local listening history in most-recent-first order and allows a saved local track to be played again.
 - `AppRuntime::view_state` now loads the legacy local-history retention limit of 500 records. The runtime test verifies route state, ordering metadata, and play-count preservation.
 - Validation: `cargo fmt --all`, `cargo test --workspace --offline` (68 tests), and `git diff --check` passed. Remote YouTube Music history, retry/error states, swipe-to-queue, and long-press actions remain explicitly incomplete.
+
+### 2026-11-29 — Smart-playlist rules and local UI
+
+- Ported `SmartPlaylistDefinition`, sort modes, rule validation, and deterministic evaluation into `crates/audify-core/src/smart_playlist.rs`, including liked, artist, date-added, recent-history, play-window, minimum-play, sorting, explicit additions, pause, and result-limit semantics.
+- Added the independent `rust_smart_playlists` SQLite table with save/list/delete operations and a 100-definition cap. Existing regular playlists remain separate.
+- Added a one-time importer for the original `audify_smart_playlists.xml` SharedPreferences payload. Rust serialization uses the original camelCase field names and uppercase sort enum values.
+- Added `AppRuntime` persistence, pause/delete, evaluation, and view-state integration. Added a basic Slint screen to create a liked-tracks rule, open its generated tracks, pause/resume, and confirm deletion.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (76 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. Android workspace checks also pass for `aarch64-linux-android` and `x86_64-linux-android`. The current runtime does not yet have reliable per-track added timestamps or all provider artist aliases, so imported added-date/artist rules are not yet fully evaluable; the full legacy editor, recommendations, and account synchronization remain incomplete.

@@ -7,7 +7,8 @@ use std::{
 
 use audify_core::{
     AppDestination, AppNavigator, AppRoute, AppTab, BackAction, LyricLine, LyricsTimeline,
-    MusicProvider, ProviderError, QueueEntry, StreamVariant, Track, TrackId,
+    MusicProvider, ProviderError, QueueEntry, SmartPlaylistCandidate, SmartPlaylistDefinition,
+    SmartPlaylistEngine, SmartPlaylistListening, StreamVariant, Track, TrackId,
 };
 use audify_playback::{PlaybackSession, RepeatMode};
 use audify_providers::{ProviderInfo, ProviderManager};
@@ -22,6 +23,7 @@ pub enum RuntimeError {
     Audio(audify_playback::AudioError),
     Provider(ProviderError),
     MissingTrack(TrackId),
+    MissingSmartPlaylist(String),
 }
 
 impl From<StorageError> for RuntimeError {
@@ -52,6 +54,7 @@ pub struct AppViewState {
     pub favorites: Vec<Track>,
     pub history: Vec<(Track, HistoryRecord)>,
     pub playlists: Vec<Playlist>,
+    pub smart_playlists: Vec<SmartPlaylistDefinition>,
     pub queue: Vec<QueueEntry>,
     pub current_track: Option<Track>,
     pub is_playing: bool,
@@ -95,15 +98,15 @@ impl AppRuntime {
             .and_then(|saved| saved.track_id.clone());
         let restored_position_ms = saved_state.as_ref().map_or(0, |saved| saved.position_ms);
         let mut lyrics = LyricsTimeline::default();
-        if let Some(offset) = database.get_setting("lyrics_offset_ms")? {
-            if let Ok(offset) = offset.parse::<i64>() {
-                lyrics.set_offset_ms(offset);
-            }
+        if let Some(offset) = database.get_setting("lyrics_offset_ms")?
+            && let Ok(offset) = offset.parse::<i64>()
+        {
+            lyrics.set_offset_ms(offset);
         }
-        if let Some(speed) = database.get_setting("lyrics_speed_percent")? {
-            if let Ok(speed) = speed.parse::<i16>() {
-                let _ = lyrics.set_speed_percent(speed);
-            }
+        if let Some(speed) = database.get_setting("lyrics_speed_percent")?
+            && let Ok(speed) = speed.parse::<i16>()
+        {
+            let _ = lyrics.set_speed_percent(speed);
         }
         Ok(Self {
             database,
@@ -220,6 +223,85 @@ impl AppRuntime {
 
     pub fn delete_playlist(&self, playlist_id: i64) -> RuntimeResult<bool> {
         Ok(self.database.delete_playlist(playlist_id)?)
+    }
+
+    pub fn save_smart_playlist(&self, definition: &SmartPlaylistDefinition) -> RuntimeResult<()> {
+        self.database.save_smart_playlist(definition)?;
+        Ok(())
+    }
+
+    pub fn set_smart_playlist_paused(&self, id: &str, paused: bool) -> RuntimeResult<bool> {
+        let Some(mut definition) = self
+            .database
+            .load_smart_playlists()?
+            .into_iter()
+            .find(|definition| definition.id == id)
+        else {
+            return Ok(false);
+        };
+        definition.paused = paused;
+        self.database.save_smart_playlist(&definition)?;
+        Ok(true)
+    }
+
+    pub fn delete_smart_playlist(&self, id: &str) -> RuntimeResult<bool> {
+        Ok(self.database.delete_smart_playlist(id)?)
+    }
+
+    pub fn evaluate_smart_playlist(
+        &self,
+        id: &str,
+        now_epoch_seconds: u64,
+    ) -> RuntimeResult<Vec<Track>> {
+        let definition = self
+            .database
+            .load_smart_playlists()?
+            .into_iter()
+            .find(|definition| definition.id == id)
+            .ok_or_else(|| RuntimeError::MissingSmartPlaylist(id.to_string()))?;
+        let favorites = self.database.load_favorites()?;
+        let history = self.database.load_history(500)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut tracks = self.database.load_library()?.tracks().to_vec();
+        tracks.extend(favorites.iter().cloned());
+        tracks.extend(history.iter().map(|(track, _)| track.clone()));
+        let candidates = tracks
+            .into_iter()
+            .filter(|track| seen.insert(track.id.0.clone()))
+            .map(|track| SmartPlaylistCandidate {
+                track,
+                artists: Vec::new(),
+                // The legacy local catalog does not yet expose a reliable
+                // per-track added timestamp to the Rust data model.
+                added_at_seconds: None,
+            })
+            .collect::<Vec<_>>();
+        let liked_ids = favorites.iter().map(|track| track.id.0.clone()).collect();
+        let recent_ids = history
+            .iter()
+            .map(|(track, _)| track.id.0.clone())
+            .collect();
+        let listening = history
+            .iter()
+            .map(|(track, record)| {
+                (
+                    track.id.0.clone(),
+                    SmartPlaylistListening {
+                        plays: record.play_count,
+                        listened_ms: 0,
+                        last_played_at_ms: Some(record.last_played_at_ms),
+                    },
+                )
+            })
+            .collect();
+        Ok(SmartPlaylistEngine::evaluate(
+            &definition,
+            &candidates,
+            &liked_ids,
+            &recent_ids,
+            now_epoch_seconds,
+            &listening,
+        ))
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> RuntimeResult<()> {
@@ -382,6 +464,7 @@ impl AppRuntime {
             // Match the legacy local-library history retention limit.
             history: self.database.load_history(500)?,
             playlists: self.database.list_playlists()?,
+            smart_playlists: self.database.load_smart_playlists()?,
             queue: self.playback.queue().entries().to_vec(),
             current_track,
             is_playing: self.playback.is_playing(),
@@ -564,6 +647,37 @@ mod tests {
             state.destination,
             AppDestination::Route(app.navigator().routes().last().unwrap().clone())
         );
+    }
+
+    #[test]
+    fn smart_playlist_rules_persist_pause_and_evaluate_against_local_library_signals() {
+        let app = runtime();
+        let id = TrackId("local:one".into());
+        app.toggle_favorite(&id, 100).unwrap();
+        let definition = SmartPlaylistDefinition {
+            id: "liked-mix".into(),
+            title: "Liked mix".into(),
+            liked_only: true,
+            ..SmartPlaylistDefinition::default()
+        };
+        app.save_smart_playlist(&definition).unwrap();
+        assert_eq!(app.view_state().unwrap().smart_playlists, vec![definition]);
+        let evaluated = app.evaluate_smart_playlist("liked-mix", 1_000).unwrap();
+        assert_eq!(
+            evaluated
+                .iter()
+                .map(|track| track.id.clone())
+                .collect::<Vec<_>>(),
+            vec![id.clone()]
+        );
+        assert!(app.set_smart_playlist_paused("liked-mix", true).unwrap());
+        assert!(
+            app.evaluate_smart_playlist("liked-mix", 1_000)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(app.delete_smart_playlist("liked-mix").unwrap());
+        assert!(app.view_state().unwrap().smart_playlists.is_empty());
     }
 
     #[test]
