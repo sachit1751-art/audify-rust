@@ -723,13 +723,29 @@ fn run_ui(
                 let _ = sender.send(Ok((lines.clone(), "lrc.red")));
                 return;
             }
-            let youtube = worker_track
-                .id
-                .0
-                .strip_prefix("youtube:")
-                .map(|video_id| YouTubeMusicProvider::new().lyrics_blocking(video_id));
+            let youtube = worker_track.id.0.strip_prefix("youtube:").map(|video_id| {
+                let youtube_provider = YouTubeMusicProvider::new();
+                let transcript = youtube_provider.transcript_lyrics_blocking(video_id);
+                if let Ok(lines) = &transcript
+                    && !lines.is_empty()
+                {
+                    return Ok((lines.clone(), "YouTube captions"));
+                }
+                let lyrics = youtube_provider.lyrics_blocking(video_id);
+                if let Ok(lines) = &lyrics
+                    && !lines.is_empty()
+                {
+                    return Ok((lines.clone(), "YouTube Music"));
+                }
+                if transcript.is_err() && lyrics.is_err() {
+                    return Err(format!(
+                        "YouTube captions: {transcript:?}; Lyrics tab: {lyrics:?}"
+                    ));
+                }
+                Ok((Vec::new(), "none"))
+            });
             let result = match youtube {
-                Some(Ok(lines)) if !lines.is_empty() => Ok((lines, "YouTube Music")),
+                Some(Ok((lines, source))) if !lines.is_empty() => Ok((lines, source)),
                 Some(Err(error)) => Err(format!(
                     "LRCLIB: {lrclib:?}; lrc.red: {lrc_red:?}; YouTube Music: {error:?}"
                 )),

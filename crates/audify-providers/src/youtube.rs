@@ -1,4 +1,5 @@
 use audify_core::{LyricLine, MusicProvider, ProviderError, StreamVariant, Track, TrackId};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -160,12 +161,49 @@ impl YouTubeMusicProvider {
         Ok(parse_lyrics_page(&page))
     }
 
+    /// Retrieves timed captions from YouTube's transcript endpoint. This is
+    /// a last-resort lyrics source; captions may contain speech or music cues.
+    pub async fn transcript_lyrics(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
+        if video_id.len() != 11
+            || !video_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(ProviderError::Unavailable);
+        }
+        let mut protobuf = Vec::with_capacity(video_id.len() + 2);
+        protobuf.push(10);
+        protobuf.push(video_id.len() as u8);
+        protobuf.extend_from_slice(video_id.as_bytes());
+        let response = self
+            .post(
+                "get_transcript",
+                json!({
+                    "context": Self::context(),
+                    "params": BASE64_STANDARD.encode(protobuf),
+                }),
+            )
+            .await?;
+        Ok(parse_transcript_cues(&response))
+    }
+
     pub fn lyrics_blocking(&self, video_id: &str) -> Result<Vec<LyricLine>, ProviderError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         runtime.block_on(self.lyrics(video_id))
+    }
+
+    pub fn transcript_lyrics_blocking(
+        &self,
+        video_id: &str,
+    ) -> Result<Vec<LyricLine>, ProviderError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        runtime.block_on(self.transcript_lyrics(video_id))
     }
 }
 
@@ -488,6 +526,34 @@ fn parse_lyrics_page(page: &Value) -> Vec<LyricLine> {
         .collect()
 }
 
+fn parse_transcript_cues(response: &Value) -> Vec<LyricLine> {
+    let mut cues = Vec::new();
+    collect_named_objects(response, "transcriptCueRenderer", &mut cues);
+    let mut lines = cues
+        .iter()
+        .filter_map(|cue| {
+            let start_ms = cue.get("startOffsetMs").and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+            })?;
+            let text = cue
+                .get("cue")
+                .map(youtube_text)
+                .unwrap_or_default()
+                .trim_matches(|character: char| character.is_whitespace() || character == '♪')
+                .to_owned();
+            (!text.is_empty()).then_some(LyricLine {
+                start_ms,
+                text,
+                words: Vec::new(),
+            })
+        })
+        .collect::<Vec<_>>();
+    lines.sort_by_key(|line| line.start_ms);
+    lines
+}
+
 fn runs_text(value: &Value) -> String {
     value
         .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
@@ -623,5 +689,23 @@ mod tests {
                 .iter()
                 .all(|line| line.start_ms == 0 && line.words.is_empty())
         );
+    }
+
+    #[test]
+    fn builds_youtube_transcript_protobuf_params_and_parses_timed_cues() {
+        let video_id = "abcdefghijk";
+        let mut protobuf = vec![10, video_id.len() as u8];
+        protobuf.extend_from_slice(video_id.as_bytes());
+        assert_eq!(BASE64_STANDARD.encode(protobuf), "CgthYmNkZWZnaGlqaw==");
+
+        let response = json!({"segments": [
+            {"transcriptCueRenderer":{"startOffsetMs":"1250","cue":{"runs":[{"text":"♪ Hello"}]}}},
+            {"transcriptCueRenderer":{"startOffsetMs":"2500","cue":{"runs":[{"text":"world ♪"}]}}}
+        ]});
+        let lines = parse_transcript_cues(&response);
+        assert_eq!(lines[0].start_ms, 1_250);
+        assert_eq!(lines[0].text, "Hello");
+        assert_eq!(lines[1].start_ms, 2_500);
+        assert_eq!(lines[1].text, "world");
     }
 }
