@@ -1523,6 +1523,73 @@ fn run_ui(
 
     sync_navigation(&window, &runtime.borrow());
     schedule_playback_clock(window.as_weak(), Rc::clone(&runtime));
+    // Drain the durable provider queue after the UI and lifecycle adapters are
+    // ready. Interrupted jobs resolve a fresh signed URL and resume only when
+    // their saved HTTP validator still matches the remote object.
+    match runtime.borrow().pending_provider_downloads() {
+        Ok(pending) if !pending.is_empty() => {
+            if let Err(error) = runtime.borrow().mark_provider_downloads_started(&pending) {
+                window.set_provider_search_status(
+                    format!("Could not restore queued downloads: {error:?}").into(),
+                );
+            } else {
+                let manager = runtime.borrow().providers().clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                *active_download_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+                let requests = pending
+                    .iter()
+                    .cloned()
+                    .map(|track| (track, Arc::clone(&cancel)))
+                    .collect::<Vec<_>>();
+                let count = requests.len();
+                let title = format!("Resuming {count} downloads");
+                if let Err(error) = download_notifier.start(&title, Arc::clone(&cancel)) {
+                    eprintln!("Audify: could not start restored download notification: {error}");
+                }
+                let (sender, receiver) = mpsc::channel();
+                let cache_directory = provider_cache_directory.clone();
+                let worker_cancel = Arc::clone(&cancel);
+                std::thread::spawn(move || {
+                    let progress_sender = sender.clone();
+                    let result =
+                        manager
+                            .download_tracks_blocking_with_progress(
+                                requests,
+                                cache_directory,
+                                move |_track, downloaded, total| {
+                                    if !worker_cancel.load(Ordering::Acquire) {
+                                        let _ = progress_sender.send(
+                                            ProviderDownloadMessage::Progress { downloaded, total },
+                                        );
+                                    }
+                                },
+                            )
+                            .map_err(|error| format!("Could not resume provider queue: {error:?}"));
+                    let _ = sender.send(ProviderDownloadMessage::BatchFinished(result));
+                });
+                window.set_download_active(true);
+                window.set_download_progress_text(
+                    format!("Restoring {count} queued tracks · up to 4 workers").into(),
+                );
+                window.set_provider_search_status(
+                    format!("Resuming {count} queued or interrupted downloads…").into(),
+                );
+                poll_provider_download(
+                    window.as_weak(),
+                    receiver,
+                    Rc::clone(&runtime),
+                    provider_cache_directory.clone(),
+                    Rc::clone(&active_download_cancel),
+                    download_notifier.clone(),
+                    title,
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => window.set_provider_search_status(
+            format!("Could not inspect saved download queue: {error:?}").into(),
+        ),
+    }
     #[cfg(target_os = "android")]
     if let (Some(session), Some(commands)) = (media_session.as_ref(), media_commands) {
         let active = Rc::new(std::cell::Cell::new(false));

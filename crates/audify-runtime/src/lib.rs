@@ -328,6 +328,37 @@ impl AppRuntime {
         Ok(true)
     }
 
+    /// Returns provider downloads that were queued or interrupted when the
+    /// process last stopped. Tracks without persisted metadata are not retried.
+    pub fn pending_provider_downloads(&self) -> RuntimeResult<Vec<Track>> {
+        self.database
+            .list_downloads()?
+            .into_iter()
+            .filter(|record| matches!(record.state.as_str(), "queued" | "interrupted"))
+            .filter_map(|record| match self.database.load_track(&record.track_id) {
+                Ok(Some(track)) => Some(Ok(track)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Marks the selected persisted jobs as active before their workers start.
+    /// A subsequent process restart converts these rows back to interrupted.
+    pub fn mark_provider_downloads_started(&self, tracks: &[Track]) -> RuntimeResult<()> {
+        for track in tracks {
+            let Some(mut record) = self.database.load_download(&track.id)? else {
+                continue;
+            };
+            if matches!(record.state.as_str(), "queued" | "interrupted") {
+                record.state = "downloading".into();
+                self.database.save_download(&record)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Repairs download records after an interrupted process or missing cache
     /// file. Partial files are retained and their actual size is restored so a
     /// provider retry can resume; signed stream URLs are never persisted.
@@ -337,7 +368,7 @@ impl AppRuntime {
             let destination = Path::new(&record.destination);
             let partial = download_partial_path(destination);
             let next = match record.state.as_str() {
-                "queued" => Some(("interrupted", 0, record.total_bytes)),
+                "queued" => None,
                 "completed" => match std::fs::metadata(destination) {
                     Ok(metadata) => {
                         let actual = metadata.len();
@@ -371,7 +402,9 @@ impl AppRuntime {
                 "downloading" => match std::fs::metadata(&partial) {
                     Ok(metadata) => Some(("interrupted", metadata.len(), record.total_bytes)),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        Some(("failed", record.bytes_downloaded, record.total_bytes))
+                        // The process can die after the durable running-state
+                        // write but before the provider creates its partial.
+                        Some(("interrupted", 0, record.total_bytes))
                     }
                     Err(error) => return Err(StorageError::Io(error).into()),
                 },
@@ -1926,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_download_intent_survives_restart_as_resumable_interrupted_record() {
+    fn queued_download_intent_is_restored_and_running_jobs_become_resumable() {
         let database = AudifyDatabase::in_memory().unwrap();
         let app = AppRuntime::new(database).unwrap();
         let track = track("youtube:queued-before-transfer");
@@ -1946,22 +1979,28 @@ mod tests {
         );
         assert!(!app.queue_provider_download(&track, &cache).unwrap());
 
-        // Startup reconciliation is the same transition used by AppRuntime::new.
-        assert_eq!(app.reconcile_downloads().unwrap(), 1);
+        // Jobs that never started remain queued for automatic startup draining.
+        assert_eq!(app.reconcile_downloads().unwrap(), 0);
         let restored = app.database().load_download(&track.id).unwrap().unwrap();
-        assert_eq!(restored.state, "interrupted");
+        assert_eq!(restored.state, "queued");
         assert_eq!(restored.bytes_downloaded, 0);
-        assert!(app.queue_provider_download(&track, &cache).unwrap());
+        assert!(!app.queue_provider_download(&track, &cache).unwrap());
         assert_eq!(
             app.database()
                 .load_download(&track.id)
                 .unwrap()
                 .unwrap()
                 .state,
-            "interrupted",
-            "re-enqueue must not overwrite a resumable interrupted record"
+            "queued",
+            "re-enqueue must not overwrite a persisted queued record"
         );
-        assert_eq!(app.reconcile_downloads().unwrap(), 0);
+        assert_eq!(
+            app.pending_provider_downloads().unwrap(),
+            vec![track.clone()]
+        );
+        app.mark_provider_downloads_started(std::slice::from_ref(&track))
+            .unwrap();
+        assert_eq!(app.reconcile_downloads().unwrap(), 1);
         assert_eq!(
             app.database()
                 .load_download(&track.id)
@@ -1970,6 +2009,7 @@ mod tests {
                 .state,
             "interrupted"
         );
+        assert_eq!(app.pending_provider_downloads().unwrap(), vec![track]);
         let _ = std::fs::remove_dir_all(cache);
     }
 
