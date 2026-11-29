@@ -12,12 +12,12 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 
 | Area | Legacy source inventory | Rust inventory | Status |
 |---|---:|---:|---|
-| Android app module | 4 Kotlin/Java files under `app/src/main/java` | Rust app crate | Partial |
-| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 26 Rust source files across 9 crates, including independent phone, TV and Wear app crates | Incomplete |
+| Android app module | 4 Kotlin/Java files under `app/src/main/java` | `crates/audify-app` plus separate `platforms/android-rust` NativeActivity Gradle module and narrow MediaSession service shim | Partial |
+| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 27 Rust source files across 9 crates, including independent phone, TV and Wear app crates | Incomplete |
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | Independent `crates/audify-tv` Slint app crate with local library/search/provider playback foundation | Partial; most original TV features remain |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | Independent `crates/audify-wear` Slint NativeActivity app plus `platforms/wearos-rust` Gradle/GMS integration | Partial; watch speaker, ambient, update and remaining screens incomplete |
-| Rust tests | — | 125 unit tests across current crates after the 2026-11-29 Wear OS Data Layer implementation | Partial coverage only |
+| Rust tests | — | 125 unit tests across current crates; Android media-service bridge added on 2026-11-29 with cross-target and Java compile validation | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -57,9 +57,9 @@ Reference roots: `core/app/src/main/java/com/music/audify/playback/` and `core/a
 |---|---|
 | Local file decode and basic playback state | Partial implementation |
 | Queue identity, shuffle, repeat and basic transport | Core implementation; needs parity validation |
-| Background playback service and process recreation | Not migrated |
-| Android MediaSession, notification controls and lock-screen metadata | Not migrated |
-| Audio focus, noisy-route handling, Bluetooth and output device selection | Not migrated |
+| Background playback service and process recreation | Partial: `platforms/android-rust/src/main/java/com/music/audify/platform/RustPlaybackService.java` is a narrow Android foreground-service adapter with `START_STICKY`, notification channel and media-playback foreground type. It keeps the app process alive while the foreground service runs, while `crates/audify-app/src/lib.rs::schedule_media_session` publishes the current Rust runtime state. `crates/audify-app/src/android_media_session.rs` starts/stops the service through JNI. The audio engine and `AppRuntime` are still owned by the NativeActivity process rather than reconstructed by the service after process death/task removal; full service-owned engine recovery and lifecycle recreation remain incomplete |
+| Android MediaSession, notification controls and lock-screen metadata | Partial: `RustPlaybackService.java` creates the framework `MediaSession`, publishes title/artist/album/duration/position and playback state, and provides previous/play-pause/next notification actions. MediaSession callbacks are forwarded through `Java_com_music_audify_platform_RustPlaybackService_onNativeMediaCommand` into the Rust `MediaCommand` channel in `crates/audify-app/src/android_media_session.rs`; `poll_media_commands` dispatches them to `AppRuntime`. Runtime state is refreshed every second. Notification permission is requested from Rust on Android 13+. Seek/queue metadata, artwork, process recreation and real lock-screen/device validation remain incomplete |
+| Audio focus, noisy-route handling, Bluetooth and output device selection | Partial: the Android service requests/releases `AudioFocusRequest`, forwards permanent/transient/duck/gain events to Rust, and registers `ACTION_AUDIO_BECOMING_NOISY`. Rust pauses on focus loss/noisy route and resumes only after a transient focus regain. Duck events currently pause instead of attenuating volume; Bluetooth device enumeration/routing, wired/USB output selection and device tests remain unimplemented |
 | Crossfade, gapless, replay gain, DSP/equalizer and spatial processing | Not migrated or not parity-verified |
 | USB/bit-perfect/exclusive output and DAC capability negotiation | Not migrated |
 | Playback speed, seek, skip segments and advanced queue editing | Not parity-verified |
@@ -269,6 +269,15 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added `platforms/wearos-rust` as a separate Gradle app module with NativeActivity manifest, matching dev/prod application IDs, watch capability resource, Play Services Wearable dependency and ARM64/x86_64 Rust native-library build tasks. The original `platforms/wearos` Kotlin/Compose module and phone/watch Kotlin protocol sources remain untouched.
 - Validation: Wear crate tests (7), `cargo test --workspace --offline` (**125 tests**), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, Android ARM64 and x86_64 non-packaging workspace checks, and `gradlew :wearos-rust:tasks --all` (Gradle module configuration) passed. No APK/AAB or packaged release was built.
 - Explicitly incomplete: incoming speaker messages and watch-owned audio streaming over `PATH_STREAM`/ChannelClient, watch MediaSession/foreground service/audio focus, volume controls, ambient/always-on, watch-face notification, onboarding, self-update, artwork/mesh presentation, complete settings and physical-watch validation. This is an independently runnable Rust Wear app foundation and remote controller, not full Wear OS parity.
+
+### 2026-11-29 — Rust-owned Android MediaSession and foreground-service bridge
+
+- Added `crates/audify-app/src/android_media_session.rs`, a JNI wrapper that publishes `AppRuntime`'s current track, duration, position and play/pause state to a platform service. It also installs a Rust command channel and receives system-originated play, pause, next, previous, audio-focus and noisy-route events through a JNI callback.
+- Added `platforms/android-rust/src/main/java/com/music/audify/platform/RustPlaybackService.java` as a narrow platform adapter. It creates the Android `MediaSession`, media-style foreground notification, transport actions, playback metadata/state, `AudioFocusRequest`, and noisy-route receiver. All playback actions are forwarded to Rust; no queue or playback policy is implemented in Java.
+- Added `platforms/android-rust` as a separate NativeActivity Gradle module with the `audify_app` Rust native library, foreground media-playback service declaration, runtime notification permission, dev/prod package flavors and ARM64/x86_64 native-library tasks. `settings.gradle.kts` includes `:app-rust`; original Kotlin app and playback-service sources remain untouched.
+- Integrated one-second state publication and 100 ms command polling in `crates/audify-app/src/lib.rs`. Focus loss pauses Rust playback; transient focus gain resumes only if the Rust runtime had paused for that focus event; noisy-route events pause without automatic resume.
+- Validation: `cargo test --workspace --offline` (**125 tests**), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, Android ARM64/x86_64 cross-checks, `gradlew :app-rust:tasks --all`, and `gradlew :app-rust:compileDevDebugJavaWithJavac` (with native-library build tasks excluded) passed. No APK/AAB was assembled.
+- Explicitly incomplete: Android service does not own/reconstruct the Rust audio engine after process death or task removal; seek, artwork and full queue metadata are not exposed to MediaSession; duck currently pauses; Android Auto browser, Cast, widgets, Quick Settings, full output routing and physical-device lifecycle/focus tests remain outstanding. This is a functional platform integration slice, not complete Android media parity.
 
 ### 2026-11-29 — Rust-owned settings foundation and category pages
 

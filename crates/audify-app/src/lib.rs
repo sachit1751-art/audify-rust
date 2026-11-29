@@ -14,6 +14,8 @@ use std::time::Duration;
 
 #[cfg(target_os = "android")]
 mod android_media;
+#[cfg(target_os = "android")]
+mod android_media_session;
 
 #[cfg(target_os = "android")]
 type PlatformApp = slint::android::AndroidApp;
@@ -34,6 +36,21 @@ fn run_ui(
         AppRuntime::new(database).expect("failed to initialize Audify runtime"),
     ));
     let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
+    #[cfg(target_os = "android")]
+    let media_session =
+        platform_app.as_ref().and_then(
+            |app| match android_media_session::AndroidMediaSession::new(app) {
+                Ok(session) => Some(Rc::new(session)),
+                Err(error) => {
+                    eprintln!("Audify: Android MediaSession bridge unavailable: {error}");
+                    None
+                }
+            },
+        );
+    #[cfg(target_os = "android")]
+    let media_commands = media_session
+        .as_ref()
+        .map(|_| android_media_session::install_command_channel());
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
@@ -923,7 +940,100 @@ fn run_ui(
     });
 
     sync_navigation(&window, &runtime.borrow());
-    window.run()
+    #[cfg(target_os = "android")]
+    if let (Some(session), Some(commands)) = (media_session.as_ref(), media_commands) {
+        let active = Rc::new(std::cell::Cell::new(false));
+        schedule_media_session(Rc::clone(&runtime), Rc::clone(session), Rc::clone(&active));
+        poll_media_commands(
+            window.as_weak(),
+            Rc::clone(&runtime),
+            Rc::clone(session),
+            commands,
+            Rc::new(std::cell::Cell::new(false)),
+        );
+    }
+    let result = window.run();
+    #[cfg(target_os = "android")]
+    if let Some(session) = media_session {
+        let _ = session.stop();
+    }
+    result
+}
+
+#[cfg(target_os = "android")]
+fn schedule_media_session(
+    app: Rc<RefCell<AppRuntime>>,
+    session: Rc<android_media_session::AndroidMediaSession>,
+    active: Rc<std::cell::Cell<bool>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(1_000), move || {
+        if let Ok(state) = app.borrow().view_state() {
+            if state.current_track.is_some() {
+                if let Err(error) = session.update(&state) {
+                    eprintln!("Audify: MediaSession state update failed: {error}");
+                }
+                active.set(true);
+            } else if active.replace(false) {
+                let _ = session.stop();
+            }
+        }
+        schedule_media_session(app, session, active);
+    });
+}
+
+#[cfg(target_os = "android")]
+fn poll_media_commands(
+    window: slint::Weak<MainWindow>,
+    app: Rc<RefCell<AppRuntime>>,
+    session: Rc<android_media_session::AndroidMediaSession>,
+    receiver: Receiver<android_media_session::MediaCommand>,
+    focus_paused: Rc<std::cell::Cell<bool>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        let mut changed = false;
+        while let Ok(command) = receiver.try_recv() {
+            use android_media_session::MediaCommand;
+            let mut app = app.borrow_mut();
+            match command {
+                MediaCommand::Play => {
+                    if app.playback().is_paused() {
+                        changed |= app.resume().is_ok();
+                    }
+                }
+                MediaCommand::Pause => {
+                    focus_paused.set(false);
+                    changed |= app.pause().is_ok();
+                }
+                MediaCommand::Next => changed |= app.play_next().is_ok(),
+                MediaCommand::Previous => changed |= app.play_previous().is_ok(),
+                MediaCommand::FocusLoss
+                | MediaCommand::FocusLossTransient
+                | MediaCommand::FocusDuck => {
+                    if app.playback().is_playing() {
+                        focus_paused.set(true);
+                        changed |= app.pause().is_ok();
+                    }
+                }
+                MediaCommand::FocusGain => {
+                    if focus_paused.replace(false) {
+                        changed |= app.resume().is_ok();
+                    }
+                }
+                MediaCommand::Noisy => {
+                    focus_paused.set(false);
+                    if app.playback().is_playing() {
+                        changed |= app.pause().is_ok();
+                    }
+                }
+            }
+        }
+        if changed {
+            if let Some(window) = window.upgrade() {
+                sync_navigation(&window, &app.borrow());
+            }
+        }
+        poll_media_commands(window, app, session, receiver, focus_paused);
+    });
 }
 
 fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
