@@ -1,9 +1,24 @@
 mod jiosaavn;
 mod subsonic;
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use audify_core::{MusicProvider, ProviderError, StreamVariant, Track};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, Empty};
+use hyper::{
+    Request, StatusCode,
+    header::{ACCEPT, USER_AGENT},
+};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
 
 pub use jiosaavn::JioSaavnProvider;
 pub use subsonic::{SubsonicConfig, SubsonicProvider};
@@ -76,6 +91,139 @@ impl ProviderManager {
             .build()
             .map_err(|error| ProviderError::Network(error.to_string()))?;
         runtime.block_on(self.search(provider_id, query))
+    }
+
+    /// Resolves and downloads a provider track into a persistent Rust-owned cache file.
+    /// The caller can hand the resulting file to the native audio engine.
+    pub async fn download_track(
+        &self,
+        track: &Track,
+        cache_directory: impl AsRef<Path>,
+    ) -> Result<PathBuf, ProviderError> {
+        let variants = self.resolve_stream(track).await?;
+        let variant = variants
+            .into_iter()
+            .max_by_key(|variant| variant.bitrate.unwrap_or(0))
+            .ok_or(ProviderError::Unavailable)?;
+        let url = url::Url::parse(&variant.url)
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        if url.scheme() != "https" {
+            return Err(ProviderError::Unsupported);
+        }
+        let connector = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .build();
+        let client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(connector);
+        let request = Request::get(url.as_str())
+            .header(ACCEPT, "audio/*,application/octet-stream;q=0.9,*/*;q=0.8")
+            .header(USER_AGENT, "Audify-Rust/0.1")
+            .body(Empty::<Bytes>::new())
+            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let response = client
+            .request(request)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(ProviderError::RateLimited {
+                retry_after_ms: None,
+            });
+        }
+        if !response.status().is_success() {
+            return Err(ProviderError::HttpStatus(response.status().as_u16()));
+        }
+
+        let mut name = track
+            .id
+            .0
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        if name.is_empty() {
+            name.push_str("track");
+        }
+        let extension = match variant.mime_type.as_deref() {
+            Some("audio/mpeg") => "mp3",
+            Some("audio/aac") => "aac",
+            Some("audio/ogg") => "ogg",
+            Some("audio/flac") => "flac",
+            _ => "m4a",
+        };
+        let directory = cache_directory.as_ref();
+        tokio::fs::create_dir_all(directory)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let destination = directory.join(format!("{name}.{extension}"));
+        let temporary = directory.join(format!("{name}.{extension}.partial"));
+        let mut file = tokio::fs::File::create(&temporary)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        let mut body = response.into_body().into_data_stream();
+        let mut total = 0_u64;
+        while let Some(chunk) = body.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temporary).await;
+                    return Err(ProviderError::Network(error.to_string()));
+                }
+            };
+            total = total.saturating_add(chunk.len() as u64);
+            if total > 512 * 1024 * 1024 {
+                drop(file);
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(ProviderError::InvalidResponse(
+                    "provider stream exceeds 512 MiB safety limit".into(),
+                ));
+            }
+            if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(ProviderError::Network(error.to_string()));
+            }
+        }
+        if let Err(error) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(ProviderError::Network(error.to_string()));
+        }
+        drop(file);
+        if total == 0 {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(ProviderError::InvalidResponse(
+                "provider returned an empty audio stream".into(),
+            ));
+        }
+        if destination.exists() {
+            tokio::fs::remove_file(&destination)
+                .await
+                .map_err(|error| ProviderError::Network(error.to_string()))?;
+        }
+        tokio::fs::rename(&temporary, &destination)
+            .await
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        Ok(destination)
+    }
+
+    pub fn download_track_blocking(
+        &self,
+        track: &Track,
+        cache_directory: impl AsRef<Path>,
+    ) -> Result<PathBuf, ProviderError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        runtime.block_on(self.download_track(track, cache_directory))
     }
 
     pub async fn search_all(

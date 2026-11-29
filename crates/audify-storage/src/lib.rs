@@ -1217,6 +1217,32 @@ impl AudifyDatabase {
     pub fn load_download(&self, track_id: &TrackId) -> StorageResult<Option<DownloadRecord>> {
         Ok(self.connection.query_row("SELECT destination,state,bytes_downloaded,total_bytes FROM downloads WHERE track_id=?1", [&track_id.0], |row| Ok(DownloadRecord { track_id: track_id.clone(), destination: row.get(0)?, state: row.get(1)?, bytes_downloaded: row.get::<_,i64>(2)? as u64, total_bytes: row.get::<_,Option<i64>>(3)?.map(|value| value as u64) })).optional()?)
     }
+
+    pub fn list_downloads(&self) -> StorageResult<Vec<DownloadRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT track_id,destination,state,bytes_downloaded,total_bytes FROM downloads ORDER BY track_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(DownloadRecord {
+                track_id: TrackId(row.get(0)?),
+                destination: row.get(1)?,
+                state: row.get(2)?,
+                bytes_downloaded: row.get::<_, i64>(3)?.max(0) as u64,
+                total_bytes: row
+                    .get::<_, Option<i64>>(4)?
+                    .map(|value| value.max(0) as u64),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StorageError::from)
+    }
+
+    pub fn remove_download(&self, track_id: &TrackId) -> StorageResult<bool> {
+        Ok(self
+            .connection
+            .execute("DELETE FROM downloads WHERE track_id=?1", [&track_id.0])?
+            > 0)
+    }
 }
 
 fn android_data_directory(internal_data_path: &Path) -> std::path::PathBuf {
@@ -1555,7 +1581,11 @@ mod tests {
             total_bytes: Some(1024),
         };
         db.save_download(&record).unwrap();
-        assert_eq!(db.load_download(&track.id).unwrap(), Some(record));
+        assert_eq!(db.load_download(&track.id).unwrap(), Some(record.clone()));
+        assert_eq!(db.list_downloads().unwrap(), vec![record.clone()]);
+        assert!(db.remove_download(&track.id).unwrap());
+        assert!(db.load_download(&track.id).unwrap().is_none());
+        assert!(!db.remove_download(&track.id).unwrap());
     }
 
     #[test]

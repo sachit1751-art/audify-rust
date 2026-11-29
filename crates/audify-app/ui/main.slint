@@ -27,6 +27,13 @@ export struct PlaylistRow {
     track-count: int,
 }
 
+export struct DownloadRow {
+    id: string,
+    title: string,
+    artist: string,
+    details: string,
+}
+
 export struct SmartPlaylistRow {
     id: string,
     title: string,
@@ -194,6 +201,7 @@ export component MainWindow inherits Window {
     in-out property <[TrackRow]> queue-items: [];
     in-out property <[LyricRow]> lyric-items: [];
     in-out property <[PlaylistRow]> playlist-items: [];
+    in-out property <[DownloadRow]> download-items: [];
     in-out property <[TrackRow]> playlist-track-items: [];
     in-out property <[SmartPlaylistRow]> smart-playlist-items: [];
     in-out property <[TrackRow]> smart-playlist-track-items: [];
@@ -245,6 +253,7 @@ export component MainWindow inherits Window {
     callback search-changed(string);
     callback search-submitted(string);
     callback search-jiosaavn(string);
+    callback provider-track-selected(string);
     callback scan-library-clicked();
     callback previous-clicked();
     callback next-clicked();
@@ -267,6 +276,9 @@ export component MainWindow inherits Window {
     callback save-smart-playlist(string, string, bool, string, string, bool, string, string, string, int, string);
     callback open-settings-category(string);
     callback setting-changed(string, string);
+    callback open-download-manager();
+    callback play-downloaded-track(string);
+    callback remove-downloaded-track(string);
     callback open-library-collection(string);
     callback open-library-entity(string, string);
 
@@ -641,7 +653,30 @@ export component MainWindow inherits Window {
                     Button { text: root.settings-auto-download-liked ? "Enabled" : "Disabled"; clicked => { root.setting-changed("auto_download_liked_songs", root.settings-auto-download-liked ? "false" : "true"); } }
                     Text { text: "Keep liked songs offline"; color: root.app-text; font-size: 14px; }
                     Button { text: root.settings-download-liked ? "Enabled" : "Disabled"; clicked => { root.setting-changed("download_liked_songs", root.settings-download-liked ? "false" : "true"); } }
-                    Text { text: "These preferences are saved locally. Download scheduling and transfer execution are not yet migrated."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
+                    Button { text: "Manage downloaded music"; clicked => { root.open-download-manager(); } }
+                    Text { text: "These preferences are saved locally. Automatic liked-song scheduling is not yet migrated."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
+                }
+                if root.current-route == "Download Manager" : VerticalBox {
+                    spacing: 10px;
+                    Text { text: "Offline music"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                    if root.download-items.length == 0 : Text { text: "No completed downloads yet. Downloaded provider tracks will appear here."; color: root.app-muted-text; font-size: 13px; wrap: word-wrap; }
+                    for download in root.download-items : Rectangle {
+                        height: 66px;
+                        background: root.app-surface;
+                        border-radius: 10px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 8px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: download.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: download.artist + " · " + download.details; color: root.app-muted-text; font-size: 10px; overflow: elide; }
+                            }
+                            Button { text: "Play"; clicked => { root.play-downloaded-track(download.id); } }
+                            Button { text: "Remove"; clicked => { root.remove-downloaded-track(download.id); } }
+                        }
+                    }
                 }
                 if root.current-route == "Playback" : VerticalBox {
                     spacing: 12px;
@@ -694,7 +729,7 @@ export component MainWindow inherits Window {
                         edited => { root.search-changed(self.text); }
                         accepted => { root.search-submitted(self.text); }
                     }
-                    Button { text: "Search JioSaavn catalogue"; clicked => { root.search-jiosaavn(root.search-query); } }
+                    Button { text: "Search JioSaavn"; clicked => { root.search-jiosaavn(root.search-query); } }
                     if root.provider-search-status != "" : Text {
                         text: root.provider-search-status;
                         color: root.app-muted-text;
@@ -714,11 +749,11 @@ export component MainWindow inherits Window {
                                 Text { text: remote-track.title; color: root.app-text; font-size: 12px; font-weight: 600; overflow: elide; }
                                 Text { text: remote-track.artist + (remote-track.album != "" ? " · " + remote-track.album : ""); color: root.app-muted-text; font-size: 10px; overflow: elide; }
                             }
-                            Text { text: "JioSaavn"; color: root.app-accent; font-size: 10px; vertical-alignment: center; }
+                            Button { text: "Play"; clicked => { root.provider-track-selected(remote-track.id); } }
                         }
                     }
                     if root.provider-search-results.length > 0 : Text {
-                        text: "Catalogue results only. Stream-to-player integration is still in progress.";
+                        text: "Select Play to resolve, cache, and start a provider stream.";
                         color: root.app-muted-text;
                         font-size: 10px;
                         wrap: word-wrap;

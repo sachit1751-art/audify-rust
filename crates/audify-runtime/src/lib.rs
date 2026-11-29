@@ -13,8 +13,8 @@ use audify_core::{
 use audify_playback::{PlaybackSession, RepeatMode};
 use audify_providers::{ProviderInfo, ProviderManager};
 use audify_storage::{
-    AudifyDatabase, HistoryRecord, PersistedPlaybackState, Playlist, SearchHistoryRecord,
-    StorageError,
+    AudifyDatabase, DownloadRecord, HistoryRecord, PersistedPlaybackState, Playlist,
+    SearchHistoryRecord, StorageError,
 };
 
 #[derive(Debug)]
@@ -55,6 +55,7 @@ pub struct AppViewState {
     pub history: Vec<(Track, HistoryRecord)>,
     pub playlists: Vec<Playlist>,
     pub smart_playlists: Vec<SmartPlaylistDefinition>,
+    pub downloads: Vec<DownloadRecord>,
     pub queue: Vec<QueueEntry>,
     pub current_track: Option<Track>,
     pub is_playing: bool,
@@ -166,6 +167,72 @@ impl AppRuntime {
 
     pub async fn resolve_artwork(&self, track: &Track) -> RuntimeResult<Option<String>> {
         Ok(self.providers.resolve_artwork(track).await?)
+    }
+
+    /// Starts a provider track after its stream has been downloaded to the Rust cache.
+    /// Provider URLs never enter SQLite; only the provider-qualified track and local cache path do.
+    pub fn play_cached_provider_track(
+        &mut self,
+        track: &Track,
+        cached_path: impl AsRef<Path>,
+    ) -> RuntimeResult<u64> {
+        self.record_completed_download(track, cached_path.as_ref())?;
+        let occurrence = self.playback.enqueue_local(track.clone(), cached_path);
+        self.playback.play_occurrence(occurrence)?;
+        self.restored_track_id = Some(track.id.clone());
+        self.restored_position_ms = 0;
+        self.database.record_play(&track.id, now_ms())?;
+        self.persist_playback_state()?;
+        Ok(occurrence)
+    }
+
+    pub fn record_completed_download(
+        &self,
+        track: &Track,
+        cached_path: &Path,
+    ) -> RuntimeResult<()> {
+        self.database.save_track(track)?;
+        let bytes = std::fs::metadata(cached_path)
+            .map_err(StorageError::Io)?
+            .len();
+        self.database.save_download(&DownloadRecord {
+            track_id: track.id.clone(),
+            destination: cached_path.to_string_lossy().into_owned(),
+            state: "completed".into(),
+            bytes_downloaded: bytes,
+            total_bytes: Some(bytes),
+        })?;
+        Ok(())
+    }
+
+    pub fn play_downloaded_track(&mut self, track_id: &TrackId) -> RuntimeResult<u64> {
+        let download = self
+            .database
+            .load_download(track_id)?
+            .ok_or_else(|| RuntimeError::MissingTrack(track_id.clone()))?;
+        if download.state != "completed" {
+            return Err(RuntimeError::Storage(StorageError::InvalidValue(
+                "download is not complete",
+            )));
+        }
+        let path = Path::new(&download.destination);
+        if !path.is_file() {
+            return Err(RuntimeError::Storage(StorageError::InvalidValue(
+                "downloaded audio file is missing",
+            )));
+        }
+        self.play_local(track_id, path)
+    }
+
+    pub fn remove_download(&self, track_id: &TrackId) -> RuntimeResult<bool> {
+        let Some(download) = self.database.load_download(track_id)? else {
+            return Ok(false);
+        };
+        let path = Path::new(&download.destination);
+        if path.is_file() {
+            std::fs::remove_file(path).map_err(StorageError::Io)?;
+        }
+        Ok(self.database.remove_download(track_id)?)
     }
 
     pub fn select_tab(&mut self, tab: AppTab) {
@@ -482,6 +549,7 @@ impl AppRuntime {
             history: self.database.load_history(500)?,
             playlists: self.database.list_playlists()?,
             smart_playlists: self.database.load_smart_playlists()?,
+            downloads: self.database.list_downloads()?,
             queue: self.playback.queue().entries().to_vec(),
             current_track,
             is_playing: self.playback.is_playing(),
@@ -1032,5 +1100,85 @@ mod tests {
         let app = runtime();
         assert_eq!(app.playback().elapsed(), Duration::ZERO);
         assert!(!app.view_state().unwrap().is_playing);
+    }
+
+    #[test]
+    fn completed_provider_download_is_persisted_without_persisting_stream_credentials() {
+        let app = runtime();
+        let track = track("jiosaavn:download-1");
+        let path =
+            std::env::temp_dir().join(format!("audify-download-test-{}.m4a", std::process::id()));
+        std::fs::write(&path, b"test audio payload").unwrap();
+        app.record_completed_download(&track, &path).unwrap();
+        let record = app.database().load_download(&track.id).unwrap().unwrap();
+        assert_eq!(record.state, "completed");
+        assert_eq!(record.bytes_downloaded, 18);
+        assert_eq!(record.total_bytes, Some(18));
+        assert_eq!(record.destination, path.to_string_lossy());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn downloaded_tracks_are_listed_playable_offline_and_removable() {
+        let mut app = runtime();
+        let track = track("local:one");
+        let path =
+            std::env::temp_dir().join(format!("audify-offline-test-{}.wav", std::process::id()));
+        let pcm = [0x00_u8, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x00, 0x00];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36_u32 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&176_400_u32.to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        std::fs::write(&path, wav).unwrap();
+        app.record_completed_download(&track, &path).unwrap();
+        let view = app.view_state().unwrap();
+        assert_eq!(view.downloads.len(), 1);
+        assert_eq!(view.downloads[0].track_id, track.id);
+        let playback_result = app.play_downloaded_track(&track.id);
+        assert!(
+            playback_result.is_ok()
+                || matches!(
+                    playback_result,
+                    Err(RuntimeError::Audio(
+                        audify_playback::AudioError::NoOutputDevice
+                    ))
+                )
+        );
+        assert_eq!(app.playback().queue().entries().len(), 1);
+        assert_eq!(app.playback().queue().entries()[0].track.id, track.id);
+        assert!(app.remove_download(&track.id).unwrap());
+        assert!(!path.exists());
+        assert!(app.view_state().unwrap().downloads.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn offline_playback_rejects_missing_cached_audio_without_queue_mutation() {
+        let mut app = runtime();
+        let track = track("local:one");
+        let missing = std::env::temp_dir().join("audify-intentionally-missing-offline-file.mp3");
+        let _ = std::fs::remove_file(&missing);
+        app.database().save_track(&track).unwrap();
+        app.database()
+            .save_download(&DownloadRecord {
+                track_id: track.id.clone(),
+                destination: missing.to_string_lossy().into_owned(),
+                state: "completed".into(),
+                bytes_downloaded: 12,
+                total_bytes: Some(12),
+            })
+            .unwrap();
+        assert!(app.play_downloaded_track(&track.id).is_err());
+        assert!(app.view_state().unwrap().queue.is_empty());
     }
 }

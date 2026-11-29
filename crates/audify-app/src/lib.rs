@@ -23,6 +23,7 @@ slint::include_modules!();
 fn run_ui(
     database: Option<AudifyDatabase>,
     platform_app: Option<PlatformApp>,
+    provider_cache_directory: std::path::PathBuf,
 ) -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     let database = database
@@ -30,6 +31,7 @@ fn run_ui(
     let runtime = Rc::new(RefCell::new(
         AppRuntime::new(database).expect("failed to initialize Audify runtime"),
     ));
+    let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
@@ -315,6 +317,7 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    let provider_tracks_for_search = Rc::clone(&provider_tracks);
     window.on_search_jiosaavn(move |query| {
         if query.trim().is_empty() {
             if let Some(window) = weak.upgrade() {
@@ -328,6 +331,7 @@ fn run_ui(
             return;
         }
         let manager = app.borrow().providers().clone();
+        provider_tracks_for_search.borrow_mut().clear();
         let (sender, receiver) = mpsc::channel();
         let query = query.to_string();
         std::thread::spawn(move || {
@@ -341,7 +345,49 @@ fn run_ui(
                 .set_provider_search_results(ModelRc::new(VecModel::from(Vec::<TrackRow>::new())));
             window.set_provider_search_status("Searching JioSaavn…".into());
         }
-        poll_provider_search(weak.clone(), receiver);
+        poll_provider_search(
+            weak.clone(),
+            receiver,
+            Rc::clone(&provider_tracks_for_search),
+            Rc::clone(&app),
+        );
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    let provider_tracks_for_play = Rc::clone(&provider_tracks);
+    let provider_cache_for_play = provider_cache_directory.clone();
+    window.on_provider_track_selected(move |track_id| {
+        let Some(track) = provider_tracks_for_play
+            .borrow()
+            .iter()
+            .find(|track| track.id.0 == track_id.as_str())
+            .cloned()
+        else {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_status(
+                    "That search result is no longer available. Search again.".into(),
+                );
+            }
+            return;
+        };
+        let manager = app.borrow().providers().clone();
+        let (sender, receiver) = mpsc::channel();
+        let cache_directory = provider_cache_for_play.clone();
+        let worker_track = track.clone();
+        std::thread::spawn(move || {
+            let result = manager
+                .download_track_blocking(&worker_track, cache_directory)
+                .map(|path| (worker_track, path))
+                .map_err(|error| format!("Could not resolve/download provider stream: {error:?}"));
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window.set_provider_search_status(
+                format!("Resolving and caching {}…", track.title).into(),
+            );
+        }
+        poll_provider_download(weak.clone(), receiver, Rc::clone(&app));
     });
 
     let weak = window.as_weak();
@@ -614,6 +660,48 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_open_download_manager(move || {
+        app.borrow_mut().open_route(AppRoute::Downloads);
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_play_downloaded_track(move |track_id| {
+        let result = app
+            .borrow_mut()
+            .play_downloaded_track(&TrackId(track_id.to_string()));
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(_) => window.set_scan_status("Playing downloaded audio offline.".into()),
+                Err(error) => {
+                    window.set_scan_status(format!("Offline playback failed: {error:?}").into())
+                }
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_remove_downloaded_track(move |track_id| {
+        let result = app.borrow().remove_download(&TrackId(track_id.to_string()));
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(true) => window.set_scan_status("Downloaded file removed.".into()),
+                Ok(false) => window.set_scan_status("Download was already removed.".into()),
+                Err(error) => {
+                    window.set_scan_status(format!("Could not remove download: {error:?}").into())
+                }
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_remove_playlist_track(move |playlist_id, index| {
         let result = app
             .borrow()
@@ -740,6 +828,28 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         })
         .collect::<Vec<_>>();
     window.set_playlist_items(ModelRc::new(VecModel::from(playlist_rows)));
+    let download_rows = state
+        .downloads
+        .iter()
+        .filter_map(|download| {
+            let track = runtime
+                .database()
+                .load_track(&download.track_id)
+                .ok()
+                .flatten()?;
+            Some(DownloadRow {
+                id: SharedString::from(download.track_id.0.as_str()),
+                title: SharedString::from(track.title.as_str()),
+                artist: SharedString::from(track.artist.as_str()),
+                details: SharedString::from(format!(
+                    "{} · {}",
+                    format_bytes(download.bytes_downloaded),
+                    download.state
+                )),
+            })
+        })
+        .collect::<Vec<_>>();
+    window.set_download_items(ModelRc::new(VecModel::from(download_rows)));
     let selected_playlist_id = match &state.destination {
         AppDestination::Route(entry) => match &entry.route {
             AppRoute::LocalPlaylist { playlist_id } => Some(*playlist_id),
@@ -943,6 +1053,21 @@ fn format_duration(duration_ms: Option<u64>) -> String {
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn format_timestamp(timestamp_ms: u64) -> String {
     let total_seconds = timestamp_ms / 1000;
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
@@ -962,11 +1087,20 @@ fn parse_optional_rule_number(value: &str) -> Result<Option<u32>, String> {
 fn poll_provider_search(
     window: slint::Weak<MainWindow>,
     receiver: Receiver<Result<Vec<Track>, String>>,
+    provider_tracks: Rc<RefCell<Vec<Track>>>,
+    app: Rc<RefCell<AppRuntime>>,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
             Ok(Ok(tracks)) => {
                 if let Some(window) = window.upgrade() {
+                    if let Err(error) = app.borrow().save_provider_tracks(&tracks) {
+                        window.set_provider_search_status(
+                            format!("Could not save provider results: {error:?}").into(),
+                        );
+                        return;
+                    }
+                    *provider_tracks.borrow_mut() = tracks.clone();
                     let rows = track_rows_vec(&tracks, &[]);
                     window.set_provider_search_results(ModelRc::new(VecModel::from(rows)));
                     window.set_provider_search_status(
@@ -979,11 +1113,54 @@ fn poll_provider_search(
                     window.set_provider_search_status(error.into());
                 }
             }
-            Err(TryRecvError::Empty) => poll_provider_search(window, receiver),
+            Err(TryRecvError::Empty) => {
+                poll_provider_search(window, receiver, provider_tracks, app)
+            }
             Err(TryRecvError::Disconnected) => {
                 if let Some(window) = window.upgrade() {
                     window.set_provider_search_status(
                         "JioSaavn search worker stopped unexpectedly.".into(),
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn poll_provider_download(
+    window: slint::Weak<MainWindow>,
+    receiver: Receiver<Result<(Track, std::path::PathBuf), String>>,
+    app: Rc<RefCell<AppRuntime>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(75), move || {
+        match receiver.try_recv() {
+            Ok(Ok((track, path))) => {
+                let mut app = app.borrow_mut();
+                let result = app.play_cached_provider_track(&track, &path);
+                if result.is_ok() {
+                    app.open_route(AppRoute::NowPlaying);
+                }
+                if let Some(window) = window.upgrade() {
+                    match result {
+                        Ok(_) => window
+                            .set_provider_search_status(format!("Playing {}", track.title).into()),
+                        Err(error) => window.set_provider_search_status(
+                            format!("Downloaded audio could not be played: {error:?}").into(),
+                        ),
+                    }
+                    sync_navigation(&window, &app);
+                }
+            }
+            Ok(Err(error)) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_provider_search_status(error.into());
+                }
+            }
+            Err(TryRecvError::Empty) => poll_provider_download(window, receiver, app),
+            Err(TryRecvError::Disconnected) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_provider_search_status(
+                        "Provider download worker stopped unexpectedly.".into(),
                     );
                 }
             }
@@ -1016,7 +1193,7 @@ fn route_label(route: &AppRoute) -> String {
         AppRoute::Favorites => "Favorites".into(),
         AppRoute::Discord => "Discord".into(),
         AppRoute::Spotify => "Spotify".into(),
-        AppRoute::Downloads => "Downloads".into(),
+        AppRoute::Downloads => "Download Manager".into(),
         AppRoute::SmartPlaylists => "Smart Playlists".into(),
         AppRoute::SmartPlaylistCreate => "Create Smart Playlist".into(),
         AppRoute::SmartPlaylistDetail { .. } => "Smart Playlist".into(),
@@ -1055,12 +1232,17 @@ fn android_main(app: slint::android::AndroidApp) {
         eprintln!("Audify: legacy smart playlist import failed: {error:?}");
     }
     slint::android::init(app.clone()).expect("failed to initialize Slint Android backend");
-    run_ui(Some(database), Some(app)).expect("Audify Rust UI failed");
+    run_ui(
+        Some(database),
+        Some(app),
+        internal_data_path.join("provider-cache"),
+    )
+    .expect("Audify Rust UI failed");
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn main() -> Result<(), slint::PlatformError> {
-    run_ui(None, None)
+    run_ui(None, None, std::env::temp_dir().join("audify-rust-cache"))
 }
 
 #[cfg(test)]
