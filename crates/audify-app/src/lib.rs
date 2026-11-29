@@ -11,14 +11,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum ProviderDownloadMessage {
-    Progress { downloaded: u64, total: Option<u64> },
+    Progress {
+        track_id: TrackId,
+        downloaded: u64,
+        total: Option<u64>,
+    },
     Finished(Result<(Track, std::path::PathBuf), String>),
     BatchFinished(Result<Vec<DownloadOutcome>, String>),
 }
@@ -109,6 +113,24 @@ fn watch_batch_cancellation(
             std::thread::sleep(Duration::from_millis(25));
         }
     });
+}
+
+fn should_emit_download_progress(
+    last_emitted: &Mutex<HashMap<String, Instant>>,
+    track_id: &TrackId,
+) -> bool {
+    let now = Instant::now();
+    let Ok(mut last_emitted) = last_emitted.lock() else {
+        return false;
+    };
+    if last_emitted
+        .get(&track_id.0)
+        .is_some_and(|last| now.duration_since(*last) < Duration::from_millis(500))
+    {
+        return false;
+    }
+    last_emitted.insert(track_id.0.clone(), now);
+    true
 }
 
 slint::include_modules!();
@@ -585,6 +607,9 @@ fn run_ui(
         }
         let notification_title = track.title.clone();
         let worker_cancel = Arc::clone(&cancel);
+        let worker_track_id = worker_track.id.clone();
+        let last_progress = Arc::new(Mutex::new(HashMap::new()));
+        let worker_last_progress = Arc::clone(&last_progress);
         std::thread::spawn(move || {
             let progress_sender = sender.clone();
             let result = manager
@@ -593,8 +618,13 @@ fn run_ui(
                     cache_directory,
                     worker_cancel,
                     move |downloaded, total| {
-                        let _ = progress_sender
-                            .send(ProviderDownloadMessage::Progress { downloaded, total });
+                        if should_emit_download_progress(&worker_last_progress, &worker_track_id) {
+                            let _ = progress_sender.send(ProviderDownloadMessage::Progress {
+                                track_id: worker_track_id.clone(),
+                                downloaded,
+                                total,
+                            });
+                        }
                     },
                 )
                 .map(|path| (worker_track, path))
@@ -706,6 +736,8 @@ fn run_ui(
         }
         let worker_cancel = Arc::clone(&cancel);
         let worker_finished = Arc::new(AtomicBool::new(false));
+        let last_progress = Arc::new(Mutex::new(HashMap::new()));
+        let worker_last_progress = Arc::clone(&last_progress);
         let watcher_finished = Arc::clone(&worker_finished);
         let watcher_tokens = active_items_for_batch
             .borrow()
@@ -719,10 +751,15 @@ fn run_ui(
                 .download_tracks_blocking_with_progress(
                     requests,
                     cache_directory,
-                    move |_track, downloaded, total| {
-                        if !worker_cancel.load(Ordering::Acquire) {
-                            let _ = progress_sender
-                                .send(ProviderDownloadMessage::Progress { downloaded, total });
+                    move |track, downloaded, total| {
+                        if !worker_cancel.load(Ordering::Acquire)
+                            && should_emit_download_progress(&worker_last_progress, &track.id)
+                        {
+                            let _ = progress_sender.send(ProviderDownloadMessage::Progress {
+                                track_id: track.id.clone(),
+                                downloaded,
+                                total,
+                            });
                         }
                     },
                 )
@@ -794,6 +831,9 @@ fn run_ui(
         }
         let notification_title = track.title.clone();
         let worker_cancel = Arc::clone(&cancel);
+        let worker_track_id = worker_track.id.clone();
+        let last_progress = Arc::new(Mutex::new(HashMap::new()));
+        let worker_last_progress = Arc::clone(&last_progress);
         std::thread::spawn(move || {
             let progress_sender = sender.clone();
             let result = manager
@@ -802,8 +842,13 @@ fn run_ui(
                     cache_directory,
                     worker_cancel,
                     move |downloaded, total| {
-                        let _ = progress_sender
-                            .send(ProviderDownloadMessage::Progress { downloaded, total });
+                        if should_emit_download_progress(&worker_last_progress, &worker_track_id) {
+                            let _ = progress_sender.send(ProviderDownloadMessage::Progress {
+                                track_id: worker_track_id.clone(),
+                                downloaded,
+                                total,
+                            });
+                        }
                     },
                 )
                 .map(|path| (worker_track, path))
@@ -1627,6 +1672,8 @@ fn run_ui(
                 let cache_directory = provider_cache_directory.clone();
                 let worker_cancel = Arc::clone(&cancel);
                 let worker_finished = Arc::new(AtomicBool::new(false));
+                let last_progress = Arc::new(Mutex::new(HashMap::new()));
+                let worker_last_progress = Arc::clone(&last_progress);
                 let watcher_tokens = active_download_items
                     .borrow()
                     .values()
@@ -1639,20 +1686,27 @@ fn run_ui(
                 );
                 std::thread::spawn(move || {
                     let progress_sender = sender.clone();
-                    let result =
-                        manager
-                            .download_tracks_blocking_with_progress(
-                                requests,
-                                cache_directory,
-                                move |_track, downloaded, total| {
-                                    if !worker_cancel.load(Ordering::Acquire) {
-                                        let _ = progress_sender.send(
-                                            ProviderDownloadMessage::Progress { downloaded, total },
-                                        );
-                                    }
-                                },
-                            )
-                            .map_err(|error| format!("Could not resume provider queue: {error:?}"));
+                    let result = manager
+                        .download_tracks_blocking_with_progress(
+                            requests,
+                            cache_directory,
+                            move |track, downloaded, total| {
+                                if !worker_cancel.load(Ordering::Acquire)
+                                    && should_emit_download_progress(
+                                        &worker_last_progress,
+                                        &track.id,
+                                    )
+                                {
+                                    let _ =
+                                        progress_sender.send(ProviderDownloadMessage::Progress {
+                                            track_id: track.id.clone(),
+                                            downloaded,
+                                            total,
+                                        });
+                                }
+                            },
+                        )
+                        .map_err(|error| format!("Could not resume provider queue: {error:?}"));
                     worker_finished.store(true, Ordering::Release);
                     let _ = sender.send(ProviderDownloadMessage::BatchFinished(result));
                 });
@@ -2294,12 +2348,23 @@ fn poll_provider_download(
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
-            Ok(ProviderDownloadMessage::Progress { downloaded, total }) => {
+            Ok(ProviderDownloadMessage::Progress {
+                track_id,
+                downloaded,
+                total,
+            }) => {
                 notifier.update(&notification_title, downloaded, total);
+                if let Err(error) = app
+                    .borrow()
+                    .update_download_progress(&track_id, downloaded, total)
+                {
+                    eprintln!("Audify: could not persist download progress: {error:?}");
+                }
                 if let Some(window) = window.upgrade() {
                     window.set_download_progress_text(
                         format_download_progress(downloaded, total).into(),
                     );
+                    sync_navigation(&window, &app.borrow());
                 }
                 poll_provider_download(
                     window,
@@ -2635,6 +2700,21 @@ mod tests {
         assert!(first.load(Ordering::Acquire));
         assert!(second.load(Ordering::Acquire));
         finished.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn download_progress_throttle_is_independent_per_track() {
+        let progress = Mutex::new(HashMap::new());
+        let first = TrackId("youtube:first".into());
+        let second = TrackId("jiosaavn:second".into());
+        assert!(should_emit_download_progress(&progress, &first));
+        assert!(!should_emit_download_progress(&progress, &first));
+        assert!(should_emit_download_progress(&progress, &second));
+        progress
+            .lock()
+            .unwrap()
+            .insert(first.0.clone(), Instant::now() - Duration::from_secs(1));
+        assert!(should_emit_download_progress(&progress, &first));
     }
 
     use super::*;

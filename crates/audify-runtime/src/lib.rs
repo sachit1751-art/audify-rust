@@ -359,6 +359,31 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Stores the latest per-track transfer progress without persisting a
+    /// provider URL. The final destination is replaced by the completed path
+    /// only after the transfer has been verified and atomically finalized.
+    pub fn update_download_progress(
+        &self,
+        track_id: &TrackId,
+        bytes_downloaded: u64,
+        total_bytes: Option<u64>,
+    ) -> RuntimeResult<()> {
+        let Some(mut record) = self.database.load_download(track_id)? else {
+            return Err(RuntimeError::MissingTrack(track_id.clone()));
+        };
+        if !matches!(
+            record.state.as_str(),
+            "queued" | "downloading" | "interrupted"
+        ) {
+            return Ok(());
+        }
+        record.state = "downloading".into();
+        record.bytes_downloaded = bytes_downloaded;
+        record.total_bytes = total_bytes.filter(|total| *total >= bytes_downloaded);
+        self.database.save_download(&record)?;
+        Ok(())
+    }
+
     /// Repairs download records after an interrupted process or missing cache
     /// file. Partial files are retained and their actual size is restored so a
     /// provider retry can resume; signed stream URLs are never persisted.
@@ -1998,6 +2023,12 @@ mod tests {
             app.pending_provider_downloads().unwrap(),
             vec![track.clone()]
         );
+        app.update_download_progress(&track.id, 4096, Some(8192))
+            .unwrap();
+        let progress = app.database().load_download(&track.id).unwrap().unwrap();
+        assert_eq!(progress.state, "downloading");
+        assert_eq!(progress.bytes_downloaded, 4096);
+        assert_eq!(progress.total_bytes, Some(8192));
         app.mark_provider_downloads_started(std::slice::from_ref(&track))
             .unwrap();
         assert_eq!(app.reconcile_downloads().unwrap(), 1);
