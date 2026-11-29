@@ -1,4 +1,6 @@
-use audify_core::{AppDestination, AppRoute, AppTab, SmartPlaylistDefinition, Track, TrackId};
+use audify_core::{
+    AppDestination, AppRoute, AppTab, SmartPlaylistDefinition, SmartPlaylistSort, Track, TrackId,
+};
 use audify_playback::RepeatMode;
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
@@ -124,6 +126,83 @@ fn run_ui(
             sync_navigation(&window, &app.borrow());
         }
     });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_save_smart_playlist(
+        move |id,
+              name,
+              liked_only,
+              artists,
+              added_days,
+              exclude_recent,
+              played_days,
+              not_played_days,
+              minimum_plays,
+              max_tracks,
+              sort_by| {
+            let app_ref = app.borrow();
+            let existing = if id.is_empty() {
+                None
+            } else {
+                app_ref.view_state().ok().and_then(|state| {
+                    state
+                        .smart_playlists
+                        .into_iter()
+                        .find(|item| item.id == id.as_str())
+                })
+            };
+            let result = (|| {
+                let definition = SmartPlaylistDefinition {
+                    id: if id.is_empty() {
+                        format!("smart:{}", now_ms())
+                    } else {
+                        id.to_string()
+                    },
+                    title: name.trim().to_string(),
+                    artists: artists
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|artist| !artist.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    liked_only,
+                    added_within_days: parse_optional_rule_number(added_days.as_str())?,
+                    exclude_recent_history: exclude_recent,
+                    played_within_days: parse_optional_rule_number(played_days.as_str())?,
+                    not_played_within_days: parse_optional_rule_number(not_played_days.as_str())?,
+                    minimum_plays: parse_optional_rule_number(minimum_plays.as_str())?,
+                    sort_by: match sort_by.as_str() {
+                        "MOST_PLAYED" => SmartPlaylistSort::MostPlayed,
+                        "RECENTLY_PLAYED" => SmartPlaylistSort::RecentlyPlayed,
+                        "RECENTLY_ADDED" => SmartPlaylistSort::RecentlyAdded,
+                        "TITLE" => SmartPlaylistSort::Title,
+                        _ => SmartPlaylistSort::LibraryOrder,
+                    },
+                    max_tracks: usize::try_from(max_tracks).unwrap_or(0),
+                    paused: existing.as_ref().is_some_and(|item| item.paused),
+                    included_song_ids: existing
+                        .as_ref()
+                        .map_or_else(Vec::new, |item| item.included_song_ids.clone()),
+                };
+                app_ref
+                    .save_smart_playlist(&definition)
+                    .map_err(|error| format!("Could not save smart playlist: {error:?}"))
+            })();
+            drop(app_ref);
+            if let Some(window) = weak.upgrade() {
+                match result {
+                    Ok(()) => {
+                        window.set_show_smart_playlist_editor(false);
+                        window.set_smart_playlist_name("".into());
+                        window.set_scan_status("Smart playlist rules saved.".into());
+                    }
+                    Err(message) => window.set_scan_status(message.into()),
+                }
+                sync_navigation(&window, &app.borrow());
+            }
+        },
+    );
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
@@ -600,6 +679,37 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
             track_count: runtime
                 .evaluate_smart_playlist(&playlist.id, now_ms() / 1000)
                 .map_or(0, |tracks| tracks.len() as i32),
+            liked_only: playlist.liked_only,
+            artists: SharedString::from(playlist.artists.join(", ")),
+            added_within_days: SharedString::from(
+                playlist
+                    .added_within_days
+                    .map_or_else(String::new, |days| days.to_string()),
+            ),
+            exclude_recent: playlist.exclude_recent_history,
+            played_within_days: SharedString::from(
+                playlist
+                    .played_within_days
+                    .map_or_else(String::new, |days| days.to_string()),
+            ),
+            not_played_within_days: SharedString::from(
+                playlist
+                    .not_played_within_days
+                    .map_or_else(String::new, |days| days.to_string()),
+            ),
+            minimum_plays: SharedString::from(
+                playlist
+                    .minimum_plays
+                    .map_or_else(String::new, |plays| plays.to_string()),
+            ),
+            sort_by: SharedString::from(match playlist.sort_by {
+                SmartPlaylistSort::LibraryOrder => "LIBRARY_ORDER",
+                SmartPlaylistSort::MostPlayed => "MOST_PLAYED",
+                SmartPlaylistSort::RecentlyPlayed => "RECENTLY_PLAYED",
+                SmartPlaylistSort::RecentlyAdded => "RECENTLY_ADDED",
+                SmartPlaylistSort::Title => "TITLE",
+            }),
+            max_tracks: playlist.max_tracks as i32,
         })
         .collect::<Vec<_>>();
     window.set_smart_playlist_items(ModelRc::new(VecModel::from(smart_playlist_rows)));
@@ -699,6 +809,17 @@ fn format_duration(duration_ms: Option<u64>) -> String {
 fn format_timestamp(timestamp_ms: u64) -> String {
     let total_seconds = timestamp_ms / 1000;
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+fn parse_optional_rule_number(value: &str) -> Result<Option<u32>, String> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| "Smart playlist rule values must be whole numbers".into())
 }
 
 fn now_ms() -> u64 {

@@ -17,7 +17,7 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 78 unit tests across current crates after the 2026-11-29 settings UI work | Partial coverage only |
+| Rust tests | — | 81 unit tests across current crates after the 2026-11-29 smart-playlist editor and metadata work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -40,7 +40,7 @@ Reference roots:
 | Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
 | Settings categories, settings search, controls and dialogs | `core/.../ui/screens/SettingsSheet.kt` | Partial: Settings tab lists the original category structure but only Downloads, Playback, and Appearance are currently exposed as working category pages. Theme mode is persisted and changes Slint light/dark surfaces; Wi-Fi-only downloads, liked-song download preferences, and crossfade-on-skip are persisted controls only. Search, choice pages, theme packs/custom themes, all remaining categories, and the underlying download/crossfade execution are not migrated |
 | Account, scrobbling, profile, Discord, Spotify auth | `core/.../ui/screens/` and `core/.../auth/` | Not migrated |
-| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Partial: local history screen (Home entry, recent-first local 500-item list, play action); smart-playlist rule engine, SQLite persistence, legacy SharedPreferences import, and basic liked-only create/open/pause/confirmed-delete UI. Remote account history, history retry/error/long-press/swipe actions, full smart-playlist editor/artist/date filters/recommendations/account sync, and the other listed features remain open |
+| Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Partial: local history screen (Home entry, recent-first local 500-item list, play action); smart-playlist rule engine, SQLite persistence, legacy SharedPreferences import, create/edit rule UI (liked, artist names, added/played/not-played windows, minimum plays, sort order, result limit), pause/resume, and confirmed delete. MediaStore `DATE_ADDED` and imported provider artist JSON now feed evaluation. Missing: richer source/library candidate aggregation, remote account history, history retry/error/long-press/swipe actions, recommendations, account sync, and the other listed features |
 | Listen Together rooms, invites, members and host controls | `core/.../ui/screens/ListenTogether*` | Route/model only; no functional UI or service |
 | Onboarding, permissions, update and feedback flows | `core/.../ui/` and `core/.../data/` | Not migrated |
 | Design system, themes, typography, artwork, motion, accessibility, localization | `sharedUi/.../ui/components/`, `theme/`, `graphics/`, `motion/` | Not migrated |
@@ -134,7 +134,16 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added the independent `rust_smart_playlists` SQLite table with save/list/delete operations and a 100-definition cap. Existing regular playlists remain separate.
 - Added a one-time importer for the original `audify_smart_playlists.xml` SharedPreferences payload. Rust serialization uses the original camelCase field names and uppercase sort enum values.
 - Added `AppRuntime` persistence, pause/delete, evaluation, and view-state integration. Added a basic Slint screen to create a liked-tracks rule, open its generated tracks, pause/resume, and confirm deletion.
-- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (76 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. Android workspace checks also pass for `aarch64-linux-android` and `x86_64-linux-android`. The current runtime does not yet have reliable per-track added timestamps or all provider artist aliases, so imported added-date/artist rules are not yet fully evaluable; the full legacy editor, recommendations, and account synchronization remain incomplete.
+- Validation at that checkpoint: `cargo fmt --all`, `cargo test --workspace --offline` (76 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. Android workspace checks passed for `aarch64-linux-android` and `x86_64-linux-android`. At that checkpoint added-date metadata and the full legacy editor were still missing; the 2026-11-29 editor/metadata work below closes part of that gap. Recommendations and account synchronization remain incomplete.
+
+### 2026-11-29 — Smart-playlist editor and rule metadata
+
+- Replaced the liked-only create shortcut with an editable Rust Slint rule form. It supports liked-only, comma-separated artist matching, added/played/not-played day windows, recent-history exclusion, minimum play count, sort mode, and result limit. Editing preserves the existing pause state and explicitly included track IDs.
+- Added Rust-side number parsing and persistence validation; malformed numbers and invalid rules are rejected by the existing engine/storage validation instead of being silently accepted.
+- Added `local_date_added_seconds` to Rust track metadata with an in-place SQLite migration. Added a targeted migration test proving existing metadata survives the new column.
+- Android MediaStore indexing now reads `DATE_ADDED` and persists it. Smart-playlist evaluation now reads that timestamp and imported `artistsJson` names, so artist and added-date rules can match local indexed tracks.
+- Added storage and runtime tests for metadata persistence, migration safety, artist aliases, and date-window evaluation.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (81 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. Android target checks are being rerun for the changed JNI scanner. MediaStore permission-denied recovery, downloaded/provider candidate aggregation, recommendation ranking, and account sync remain incomplete.
 
 ### 2026-11-29 — Favorites screen
 

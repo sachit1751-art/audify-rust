@@ -32,6 +32,15 @@ export struct SmartPlaylistRow {
     title: string,
     paused: bool,
     track-count: int,
+    liked-only: bool,
+    artists: string,
+    added-within-days: string,
+    exclude-recent: bool,
+    played-within-days: string,
+    not-played-within-days: string,
+    minimum-plays: string,
+    sort-by: string,
+    max-tracks: int,
 }
 
 component NavigationItem inherits Rectangle {
@@ -185,6 +194,17 @@ export component MainWindow inherits Window {
     in-out property <[SmartPlaylistRow]> smart-playlist-items: [];
     in-out property <[TrackRow]> smart-playlist-track-items: [];
     in-out property <string> smart-playlist-name: "";
+    in-out property <bool> show-smart-playlist-editor: false;
+    in-out property <string> editing-smart-playlist-id: "";
+    in-out property <bool> smart-playlist-liked-only: false;
+    in-out property <string> smart-playlist-artists: "";
+    in-out property <string> smart-playlist-added-days: "";
+    in-out property <bool> smart-playlist-exclude-recent: false;
+    in-out property <string> smart-playlist-played-days: "";
+    in-out property <string> smart-playlist-not-played-days: "";
+    in-out property <string> smart-playlist-minimum-plays: "";
+    in-out property <string> smart-playlist-sort-by: "LIBRARY_ORDER";
+    in-out property <int> smart-playlist-max-tracks: 100;
     in-out property <string> selected-smart-playlist-id: "";
     in-out property <bool> show-delete-smart-playlist-confirmation: false;
     in-out property <string> pending-delete-smart-playlist-id: "";
@@ -239,6 +259,7 @@ export component MainWindow inherits Window {
     callback open-smart-playlist(string);
     callback toggle-smart-playlist(string, bool);
     callback delete-smart-playlist(string);
+    callback save-smart-playlist(string, string, bool, string, string, bool, string, string, string, int, string);
     callback open-settings-category(string);
     callback setting-changed(string, string);
 
@@ -701,14 +722,66 @@ export component MainWindow inherits Window {
                 if root.current-route == "Smart Playlists" : VerticalBox {
                     spacing: 10px;
                     Text { text: "Your music, organized automatically"; color: root.app-muted-text; font-size: 13px; }
-                    HorizontalBox {
-                        spacing: 6px;
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            text <=> root.smart-playlist-name;
-                            placeholder-text: "New smart playlist name";
+                    Button {
+                        text: "Create smart playlist";
+                        clicked => {
+                            root.editing-smart-playlist-id = "";
+                            root.smart-playlist-name = "";
+                            root.smart-playlist-liked-only = false;
+                            root.smart-playlist-artists = "";
+                            root.smart-playlist-added-days = "";
+                            root.smart-playlist-exclude-recent = false;
+                            root.smart-playlist-played-days = "";
+                            root.smart-playlist-not-played-days = "";
+                            root.smart-playlist-minimum-plays = "";
+                            root.smart-playlist-sort-by = "LIBRARY_ORDER";
+                            root.smart-playlist-max-tracks = 100;
+                            root.show-smart-playlist-editor = true;
                         }
-                        Button { text: "Create liked mix"; clicked => { root.create-smart-playlist(root.smart-playlist-name); } }
+                    }
+                    if root.show-smart-playlist-editor : Rectangle {
+                        background: root.app-selected-surface;
+                        border-radius: 14px;
+                        VerticalBox {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: root.editing-smart-playlist-id == "" ? "Create smart playlist" : "Edit smart playlist"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                            LineEdit { text <=> root.smart-playlist-name; placeholder-text: "Playlist name"; }
+                            Button { text: root.smart-playlist-liked-only ? "✓ Liked tracks only" : "Liked tracks only"; clicked => { root.smart-playlist-liked-only = !root.smart-playlist-liked-only; } }
+                            LineEdit { text <=> root.smart-playlist-artists; placeholder-text: "Artist names, comma separated (optional)"; }
+                            LineEdit { text <=> root.smart-playlist-added-days; placeholder-text: "Added within days (optional)"; }
+                            Button { text: root.smart-playlist-exclude-recent ? "✓ Exclude recent history" : "Exclude recent history"; clicked => { root.smart-playlist-exclude-recent = !root.smart-playlist-exclude-recent; } }
+                            LineEdit { text <=> root.smart-playlist-played-days; placeholder-text: "Played within days (optional)"; }
+                            LineEdit { text <=> root.smart-playlist-not-played-days; placeholder-text: "Not played within days (optional)"; }
+                            LineEdit { text <=> root.smart-playlist-minimum-plays; placeholder-text: "Minimum play count (optional)"; }
+                            HorizontalBox {
+                                spacing: 6px;
+                                Text { text: "Sort: " + root.smart-playlist-sort-by; color: root.app-text; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button {
+                                    text: "Change";
+                                    clicked => {
+                                        root.smart-playlist-sort-by = root.smart-playlist-sort-by == "LIBRARY_ORDER" ? "MOST_PLAYED" : root.smart-playlist-sort-by == "MOST_PLAYED" ? "RECENTLY_PLAYED" : root.smart-playlist-sort-by == "RECENTLY_PLAYED" ? "RECENTLY_ADDED" : root.smart-playlist-sort-by == "RECENTLY_ADDED" ? "TITLE" : "LIBRARY_ORDER";
+                                    }
+                                }
+                            }
+                            HorizontalBox {
+                                spacing: 6px;
+                                Text { text: "Maximum tracks: " + root.smart-playlist-max-tracks; color: root.app-text; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "−"; clicked => { root.smart-playlist-max-tracks = max(1, root.smart-playlist-max-tracks - 10); } }
+                                Button { text: "+"; clicked => { root.smart-playlist-max-tracks = min(500, root.smart-playlist-max-tracks + 10); } }
+                            }
+                            HorizontalBox {
+                                alignment: end;
+                                spacing: 8px;
+                                Button { text: "Cancel"; clicked => { root.show-smart-playlist-editor = false; } }
+                                Button {
+                                    text: "Save rules";
+                                    clicked => {
+                                        root.save-smart-playlist(root.editing-smart-playlist-id, root.smart-playlist-name, root.smart-playlist-liked-only, root.smart-playlist-artists, root.smart-playlist-added-days, root.smart-playlist-exclude-recent, root.smart-playlist-played-days, root.smart-playlist-not-played-days, root.smart-playlist-minimum-plays, root.smart-playlist-max-tracks, root.smart-playlist-sort-by);
+                                    }
+                                }
+                            }
+                        }
                     }
                     if root.smart-playlist-items.length == 0 : Text {
                         text: "Create a rule-based mix from your liked tracks.";
@@ -729,6 +802,23 @@ export component MainWindow inherits Window {
                                 Text { text: playlist.track-count + " tracks" + (playlist.paused ? " · Paused" : " · Auto-updating"); color: root.app-muted-text; font-size: 10px; }
                             }
                             Button { text: "Open"; clicked => { root.open-smart-playlist(playlist.id); } }
+                            Button {
+                                text: "Edit";
+                                clicked => {
+                                    root.editing-smart-playlist-id = playlist.id;
+                                    root.smart-playlist-name = playlist.title;
+                                    root.smart-playlist-liked-only = playlist.liked-only;
+                                    root.smart-playlist-artists = playlist.artists;
+                                    root.smart-playlist-added-days = playlist.added-within-days;
+                                    root.smart-playlist-exclude-recent = playlist.exclude-recent;
+                                    root.smart-playlist-played-days = playlist.played-within-days;
+                                    root.smart-playlist-not-played-days = playlist.not-played-within-days;
+                                    root.smart-playlist-minimum-plays = playlist.minimum-plays;
+                                    root.smart-playlist-sort-by = playlist.sort-by;
+                                    root.smart-playlist-max-tracks = playlist.max-tracks;
+                                    root.show-smart-playlist-editor = true;
+                                }
+                            }
                             Button { text: playlist.paused ? "Resume" : "Pause"; clicked => { root.toggle-smart-playlist(playlist.id, !playlist.paused); } }
                             Button {
                                 text: "Delete";

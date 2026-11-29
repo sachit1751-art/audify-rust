@@ -75,6 +75,7 @@ pub struct TrackProviderMetadata {
     pub is_video: bool,
     pub is_video_origin: bool,
     pub set_video_id: Option<String>,
+    pub local_date_added_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,7 +257,8 @@ impl AudifyDatabase {
                  album_id TEXT,
                  is_video INTEGER NOT NULL DEFAULT 0,
                  is_video_origin INTEGER NOT NULL DEFAULT 0,
-                 set_video_id TEXT
+                 set_video_id TEXT,
+                 local_date_added_seconds INTEGER
              );
              CREATE TABLE IF NOT EXISTS rust_track_sources (
                  track_id TEXT PRIMARY KEY NOT NULL REFERENCES tracks(track_id) ON DELETE CASCADE,
@@ -319,6 +321,16 @@ impl AudifyDatabase {
         if !has_artwork_url {
             self.connection
                 .execute_batch("ALTER TABLE tracks ADD COLUMN artwork_url TEXT;")?;
+        }
+        let has_added_timestamp: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rust_track_metadata') WHERE name='local_date_added_seconds')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_added_timestamp {
+            self.connection.execute_batch(
+                "ALTER TABLE rust_track_metadata ADD COLUMN local_date_added_seconds INTEGER;",
+            )?;
         }
         self.import_legacy_room_v2()?;
         Ok(())
@@ -494,7 +506,7 @@ impl AudifyDatabase {
         Ok(self
             .connection
             .query_row(
-                "SELECT artist_id,artists_json,album_id,is_video,is_video_origin,set_video_id
+                "SELECT artist_id,artists_json,album_id,is_video,is_video_origin,set_video_id,local_date_added_seconds
              FROM rust_track_metadata WHERE track_id=?1",
                 [&track_id.0],
                 |row| {
@@ -506,10 +518,51 @@ impl AudifyDatabase {
                         is_video: row.get(3)?,
                         is_video_origin: row.get(4)?,
                         set_video_id: row.get(5)?,
+                        local_date_added_seconds: row
+                            .get::<_, Option<i64>>(6)?
+                            .map(|value| value.max(0) as u64),
                     })
                 },
             )
             .optional()?)
+    }
+
+    pub fn save_track_metadata(&self, metadata: &TrackProviderMetadata) -> StorageResult<()> {
+        let added_at = metadata
+            .local_date_added_seconds
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| {
+                StorageError::InvalidValue("track added timestamp exceeds SQLite integer range")
+            })?;
+        self.connection.execute(
+            "INSERT INTO rust_track_metadata(track_id,artist_id,artists_json,album_id,is_video,is_video_origin,set_video_id,local_date_added_seconds)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(track_id) DO UPDATE SET artist_id=excluded.artist_id,artists_json=excluded.artists_json,
+               album_id=excluded.album_id,is_video=excluded.is_video,is_video_origin=excluded.is_video_origin,
+               set_video_id=excluded.set_video_id,
+               local_date_added_seconds=COALESCE(excluded.local_date_added_seconds,rust_track_metadata.local_date_added_seconds)",
+            params![metadata.track_id.0, metadata.artist_id, metadata.artists_json, metadata.album_id,
+                metadata.is_video, metadata.is_video_origin, metadata.set_video_id, added_at],
+        )?;
+        Ok(())
+    }
+
+    /// Persists the source's real added timestamp without overwriting provider metadata.
+    pub fn save_track_added_at(
+        &self,
+        track_id: &TrackId,
+        added_at_seconds: u64,
+    ) -> StorageResult<()> {
+        let added_at_seconds = i64::try_from(added_at_seconds).map_err(|_| {
+            StorageError::InvalidValue("track added timestamp exceeds SQLite integer range")
+        })?;
+        self.connection.execute(
+            "INSERT INTO rust_track_metadata(track_id,local_date_added_seconds) VALUES(?1,?2)
+             ON CONFLICT(track_id) DO UPDATE SET local_date_added_seconds=excluded.local_date_added_seconds",
+            params![track_id.0, added_at_seconds],
+        )?;
+        Ok(())
     }
 
     pub fn load_library(&self) -> StorageResult<MusicLibrary> {
@@ -1346,6 +1399,29 @@ mod tests {
     }
 
     #[test]
+    fn local_track_added_timestamp_persists_without_clobbering_artist_metadata() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let track = sample_track();
+        db.save_track(&track).unwrap();
+        db.save_track_metadata(&TrackProviderMetadata {
+            track_id: track.id.clone(),
+            artist_id: Some("artist-1".into()),
+            artists_json: Some(r#"[{"name":"Example Artist","browseId":"artist-1"}]"#.into()),
+            album_id: Some("album-1".into()),
+            is_video: false,
+            is_video_origin: false,
+            set_video_id: None,
+            local_date_added_seconds: None,
+        })
+        .unwrap();
+        db.save_track_added_at(&track.id, 1_700_000_000).unwrap();
+        let metadata = db.load_track_metadata(&track.id).unwrap().unwrap();
+        assert_eq!(metadata.local_date_added_seconds, Some(1_700_000_000));
+        assert_eq!(metadata.artist_id.as_deref(), Some("artist-1"));
+        assert_eq!(metadata.album_id.as_deref(), Some("album-1"));
+    }
+
+    #[test]
     fn playlist_preserves_track_order_and_identity() {
         let db = AudifyDatabase::in_memory().unwrap();
         let track = sample_track();
@@ -1760,5 +1836,26 @@ mod tests {
             db.get_setting("theme_mode").unwrap().as_deref(),
             Some("dark")
         );
+    }
+
+    #[test]
+    fn existing_rust_track_metadata_table_receives_added_timestamp_column() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE tracks(track_id TEXT PRIMARY KEY NOT NULL,title TEXT NOT NULL,artist TEXT NOT NULL,album TEXT,duration_ms INTEGER,artwork_url TEXT);
+                 CREATE TABLE rust_track_metadata(track_id TEXT PRIMARY KEY NOT NULL,artist_id TEXT,artists_json TEXT,album_id TEXT,is_video INTEGER NOT NULL DEFAULT 0,is_video_origin INTEGER NOT NULL DEFAULT 0,set_video_id TEXT);
+                 INSERT INTO tracks VALUES('local:one','One','Artist',NULL,180000,NULL);
+                 INSERT INTO rust_track_metadata(track_id,artist_id) VALUES('local:one','artist:one');",
+            )
+            .unwrap();
+        let db = AudifyDatabase { connection };
+        db.migrate().unwrap();
+        let metadata = db
+            .load_track_metadata(&TrackId("local:one".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.artist_id.as_deref(), Some("artist:one"));
+        assert_eq!(metadata.local_date_added_seconds, None);
     }
 }

@@ -268,12 +268,18 @@ impl AppRuntime {
         let candidates = tracks
             .into_iter()
             .filter(|track| seen.insert(track.id.0.clone()))
-            .map(|track| SmartPlaylistCandidate {
-                track,
-                artists: Vec::new(),
-                // The legacy local catalog does not yet expose a reliable
-                // per-track added timestamp to the Rust data model.
-                added_at_seconds: None,
+            .map(|track| {
+                let metadata = self.database.load_track_metadata(&track.id).ok().flatten();
+                SmartPlaylistCandidate {
+                    artists: metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.artists_json.as_deref())
+                        .map(parse_artist_names)
+                        .unwrap_or_default(),
+                    added_at_seconds: metadata
+                        .and_then(|metadata| metadata.local_date_added_seconds),
+                    track,
+                }
             })
             .collect::<Vec<_>>();
         let liked_ids = favorites.iter().map(|track| track.id.0.clone()).collect();
@@ -520,6 +526,23 @@ impl AppRuntime {
     }
 }
 
+fn parse_artist_names(raw: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|artist| {
+            artist
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 fn parse_repeat_mode(value: &str) -> RepeatMode {
     match value.to_ascii_lowercase().as_str() {
         "one" => RepeatMode::One,
@@ -548,6 +571,7 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use audify_providers::{SubsonicConfig, SubsonicProvider};
+    use audify_storage::TrackProviderMetadata;
     use std::time::Duration;
 
     fn track(id: &str) -> Track {
@@ -699,6 +723,54 @@ mod tests {
         );
         assert!(app.delete_smart_playlist("liked-mix").unwrap());
         assert!(app.view_state().unwrap().smart_playlists.is_empty());
+    }
+
+    #[test]
+    fn smart_playlist_artist_and_added_date_rules_use_persisted_track_metadata() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        let song = track("local:one");
+        database.save_track(&song).unwrap();
+        database
+            .save_track_metadata(&TrackProviderMetadata {
+                track_id: song.id.clone(),
+                artist_id: None,
+                artists_json: Some(
+                    serde_json::json!([{"name":"Guest Artist","browseId":"artist:guest"}])
+                        .to_string(),
+                ),
+                album_id: None,
+                is_video: false,
+                is_video_origin: false,
+                set_video_id: None,
+                local_date_added_seconds: None,
+            })
+            .unwrap();
+        let now = now_ms() / 1000;
+        database
+            .save_track_added_at(&song.id, now.saturating_sub(2 * 86_400))
+            .unwrap();
+        let app = AppRuntime::new(database).unwrap();
+        let definition = SmartPlaylistDefinition {
+            id: "guest-artist-mix".into(),
+            title: "Guest artist mix".into(),
+            artists: vec!["Guest Artist".into()],
+            added_within_days: Some(7),
+            ..SmartPlaylistDefinition::default()
+        };
+        app.save_smart_playlist(&definition).unwrap();
+        assert_eq!(
+            app.evaluate_smart_playlist(&definition.id, now).unwrap(),
+            vec![song.clone()]
+        );
+
+        let mut older_than_window = definition;
+        older_than_window.added_within_days = Some(1);
+        app.save_smart_playlist(&older_than_window).unwrap();
+        assert!(
+            app.evaluate_smart_playlist(&older_than_window.id, now)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

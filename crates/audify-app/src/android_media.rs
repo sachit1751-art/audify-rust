@@ -130,7 +130,7 @@ pub fn scan_local_audio(app: &AndroidApp, database: &AudifyDatabase) -> Result<u
         )
         .and_then(|value| value.l())
         .map_err(jni_error)?;
-    let projection_names = ["_id", "title", "artist", "album", "duration"];
+    let projection_names = ["_id", "title", "artist", "album", "duration", "date_added"];
     let projection = env
         .new_object_array(
             projection_names.len() as i32,
@@ -182,6 +182,7 @@ fn scan_cursor(
     let artist_column = column_index(env, cursor, "artist")?;
     let album_column = column_index(env, cursor, "album")?;
     let duration_column = column_index(env, cursor, "duration")?;
+    let date_added_column = column_index(env, cursor, "date_added")?;
     let mut scanned = 0;
 
     loop {
@@ -209,6 +210,10 @@ fn scan_cursor(
             .call_method(cursor, "getLong", "(I)J", &[JValue::Int(duration_column)])
             .and_then(|value| value.j())
             .map_err(jni_error)?;
+        let date_added = env
+            .call_method(cursor, "getLong", "(I)J", &[JValue::Int(date_added_column)])
+            .and_then(|value| value.j())
+            .map_err(jni_error)?;
         let track_id = TrackId(format!("local:media:{media_id}"));
         let track = Track {
             id: track_id.clone(),
@@ -221,6 +226,11 @@ fn scan_cursor(
         database
             .save_track(&track)
             .map_err(|error| format!("Could not save media metadata: {error:?}"))?;
+        if date_added > 0 {
+            database
+                .save_track_added_at(&track_id, date_added as u64)
+                .map_err(|error| format!("Could not save media added timestamp: {error:?}"))?;
+        }
         database
             .save_track_source(&TrackSource {
                 track_id,

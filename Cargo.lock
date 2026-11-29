@@ -574,6 +574,7 @@ dependencies = [
  "audify-playback",
  "audify-providers",
  "audify-storage",
+ "serde_json",
 ]
 
 [[package]]
