@@ -21,6 +21,12 @@ export struct TvCollectionRow {
     count: string,
 }
 
+export struct TvPlaylistRow {
+    id: string,
+    title: string,
+    count: string,
+}
+
 export component TvWindow inherits Window {
     title: "Audify TV";
     width: 1280px;
@@ -34,6 +40,9 @@ export component TvWindow inherits Window {
     in-out property <[TvQueueRow]> queue-items: [];
     in-out property <[TvCollectionRow]> artist-items: [];
     in-out property <[TvCollectionRow]> album-items: [];
+    in-out property <[TvPlaylistRow]> playlist-items: [];
+    in-out property <[TvTrackRow]> favorite-items: [];
+    in-out property <[TvTrackRow]> history-items: [];
     in-out property <[TvTrackRow]> collection-track-items: [];
     in-out property <string> collection-title: "";
     in-out property <string> search-query: "";
@@ -53,6 +62,7 @@ export component TvWindow inherits Window {
     callback queue-item-selected(string);
     callback queue-item-removed(string);
     callback collection-selected(string, string, bool);
+    callback playlist-selected(string);
     callback volume-adjusted(float);
     callback toggle-play();
     callback previous-clicked();
@@ -93,6 +103,9 @@ export component TvWindow inherits Window {
                     Button { text: "Library"; clicked => { root.section = "Library"; root.section-selected("Library"); } }
                     Button { text: "Artists"; clicked => { root.section = "Artists"; root.section-selected("Artists"); } }
                     Button { text: "Albums"; clicked => { root.section = "Albums"; root.section-selected("Albums"); } }
+                    Button { text: "Favorites"; clicked => { root.section = "Favorites"; root.section-selected("Favorites"); } }
+                    Button { text: "History"; clicked => { root.section = "History"; root.section-selected("History"); } }
+                    Button { text: "Playlists"; clicked => { root.section = "Playlists"; root.section-selected("Playlists"); } }
                     Button { text: "Queue"; clicked => { root.section = "Queue"; root.section-selected("Queue"); } }
                     Button { text: "Search"; clicked => { root.section = "Search"; root.section-selected("Search"); } }
                     Rectangle { height: 18px; }
@@ -194,6 +207,51 @@ export component TvWindow inherits Window {
                                 for track[index] in root.collection-track-items : Button {
                                     text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
                                     clicked => { root.local-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Favorites" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Favorites"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.favorite-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.local-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "History" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Recently played"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for track[index] in root.history-items : Button {
+                                    text: track.title + "     ·     " + track.artist + "     ·     " + track.album;
+                                    clicked => { root.local-track-selected(track.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.section == "Playlists" : VerticalBox {
+                        spacing: 12px;
+                        Text { text: "Playlists"; color: #f2f4f7; font-size: 32px; font-weight: 700; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalBox {
+                                spacing: 8px;
+                                for playlist[index] in root.playlist-items : Button {
+                                    text: playlist.title + "     ·     " + playlist.count;
+                                    clicked => { root.playlist-selected(playlist.id); }
                                 }
                             }
                         }

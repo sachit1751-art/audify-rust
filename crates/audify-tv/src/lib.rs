@@ -3,7 +3,7 @@ use audify_core::TrackId;
 use audify_core::{StreamVariant, Track};
 use audify_playback::{AudioEngine, PreparedAudio};
 use audify_runtime::AppRuntime;
-use audify_storage::AudifyDatabase;
+use audify_storage::{AudifyDatabase, Playlist};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 #[cfg(target_os = "android")]
@@ -87,6 +87,14 @@ fn collection_rows(tracks: &[Track], artists: bool) -> Vec<TvCollectionRow> {
         .collect()
 }
 
+fn playlist_tracks(library: &[Track], playlist: &Playlist) -> Vec<Track> {
+    playlist
+        .track_ids
+        .iter()
+        .filter_map(|id| library.iter().find(|track| &track.id == id).cloned())
+        .collect()
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,6 +118,24 @@ fn stream_extension(mime_type: &str) -> &'static str {
 fn sync_tv(window: &TvWindow, app: &AppRuntime) {
     if let Ok(state) = app.view_state() {
         window.set_library_items(rows(&state.library));
+        window.set_favorite_items(rows(&state.favorites));
+        let history = state
+            .history
+            .iter()
+            .map(|(track, _)| track.clone())
+            .collect::<Vec<_>>();
+        window.set_history_items(rows(&history));
+        window.set_playlist_items(ModelRc::new(VecModel::from(
+            state
+                .playlists
+                .iter()
+                .map(|playlist| TvPlaylistRow {
+                    id: playlist.id.to_string().into(),
+                    title: playlist.name.clone().into(),
+                    count: format!("{} tracks", playlist.track_ids.len()).into(),
+                })
+                .collect::<Vec<_>>(),
+        )));
         window.set_artist_items(ModelRc::new(VecModel::from(collection_rows(
             &state.library,
             true,
@@ -195,6 +221,41 @@ fn run_tv(
                 Err(error) => {
                     window.set_status(format!("Could not open collection: {error:?}").into())
                 }
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_playlist_selected(move |playlist_id| {
+        let result = playlist_id
+            .parse::<i64>()
+            .map_err(|_| "Invalid playlist identifier".to_owned())
+            .and_then(|playlist_id| {
+                app.borrow()
+                    .view_state()
+                    .map_err(|error| format!("Could not load playlists: {error:?}"))
+                    .and_then(|state| {
+                        let playlist = state
+                            .playlists
+                            .iter()
+                            .find(|playlist| playlist.id == playlist_id)
+                            .ok_or_else(|| "Playlist no longer exists".to_owned())?;
+                        Ok((
+                            playlist.name.clone(),
+                            playlist_tracks(&state.library, playlist),
+                        ))
+                    })
+            });
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok((name, tracks)) => {
+                    window.set_collection_title(name.into());
+                    window.set_collection_track_items(rows(&tracks));
+                    window.set_section("CollectionDetail".into());
+                    window.set_status(format!("{} tracks", tracks.len()).into());
+                }
+                Err(error) => window.set_status(error.into()),
             }
         }
     });
@@ -749,5 +810,42 @@ mod tests {
         assert!(albums.iter().any(
             |album| album.subtitle.as_str() == "Artist B" && album.count.as_str() == "1 tracks"
         ));
+    }
+
+    #[test]
+    fn tv_playlist_detail_preserves_saved_track_order_and_skips_missing_library_rows() {
+        let first = Track {
+            id: TrackId("one".into()),
+            title: "First".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_ms: None,
+            artwork_url: None,
+        };
+        let second = Track {
+            id: TrackId("two".into()),
+            title: "Second".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_ms: None,
+            artwork_url: None,
+        };
+        let playlist = Playlist {
+            id: 7,
+            name: "Road trip".into(),
+            track_ids: vec![
+                TrackId("two".into()),
+                TrackId("missing".into()),
+                TrackId("one".into()),
+            ],
+        };
+        let tracks = playlist_tracks(&[first, second], &playlist);
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Second", "First"]
+        );
     }
 }
