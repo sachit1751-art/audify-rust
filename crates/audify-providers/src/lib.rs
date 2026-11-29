@@ -1,9 +1,11 @@
+mod jiosaavn;
 mod subsonic;
 
 use std::sync::Arc;
 
 use audify_core::{MusicProvider, ProviderError, StreamVariant, Track};
 
+pub use jiosaavn::JioSaavnProvider;
 pub use subsonic::{SubsonicConfig, SubsonicProvider};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,7 +15,7 @@ pub struct ProviderInfo {
     pub configured: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProviderManager {
     providers: Vec<Arc<dyn MusicProvider>>,
 }
@@ -27,6 +29,12 @@ impl ProviderManager {
         let mut manager = Self::new();
         manager.register(Arc::new(SubsonicProvider::new(config)?));
         Ok(manager)
+    }
+
+    pub fn with_jiosaavn() -> Self {
+        let mut manager = Self::new();
+        manager.register(Arc::new(JioSaavnProvider::new()));
+        manager
     }
 
     pub fn register(&mut self, provider: Arc<dyn MusicProvider>) {
@@ -54,6 +62,20 @@ impl ProviderManager {
         query: &str,
     ) -> Result<Vec<Track>, ProviderError> {
         self.provider(provider_id)?.search(query).await
+    }
+
+    /// Runs a provider search on a dedicated caller thread. The UI uses this
+    /// from its background worker so the Slint event loop is never blocked.
+    pub fn search_blocking(
+        &self,
+        provider_id: &str,
+        query: &str,
+    ) -> Result<Vec<Track>, ProviderError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ProviderError::Network(error.to_string()))?;
+        runtime.block_on(self.search(provider_id, query))
     }
 
     pub async fn search_all(

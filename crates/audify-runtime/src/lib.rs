@@ -112,7 +112,7 @@ impl AppRuntime {
             database,
             navigator: AppNavigator::default(),
             playback,
-            providers: ProviderManager::new(),
+            providers: ProviderManager::with_jiosaavn(),
             playback_speed: if playback_speed.is_finite() && (0.5..=2.0).contains(&playback_speed) {
                 playback_speed
             } else {
@@ -151,6 +151,13 @@ impl AppRuntime {
         }
         self.database.record_search_query(query, now_ms())?;
         Ok(tracks)
+    }
+
+    pub fn save_provider_tracks(&self, tracks: &[Track]) -> RuntimeResult<()> {
+        for track in tracks {
+            self.database.save_track(track)?;
+        }
+        Ok(())
     }
 
     pub async fn resolve_stream(&self, track: &Track) -> RuntimeResult<Vec<StreamVariant>> {
@@ -840,9 +847,19 @@ mod tests {
         .unwrap();
         app.register_provider(Arc::new(provider));
         let view = app.view_state().unwrap();
-        assert_eq!(view.providers.len(), 1);
-        assert_eq!(view.providers[0].id, "subsonic");
-        assert!(view.providers[0].configured);
+        assert_eq!(view.providers.len(), 2);
+        let subsonic = view
+            .providers
+            .iter()
+            .find(|provider| provider.id == "subsonic")
+            .unwrap();
+        let jiosaavn = view
+            .providers
+            .iter()
+            .find(|provider| provider.id == "jiosaavn")
+            .unwrap();
+        assert!(subsonic.configured);
+        assert!(jiosaavn.configured);
     }
 
     #[test]

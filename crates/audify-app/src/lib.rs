@@ -7,6 +7,8 @@ use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 #[cfg(target_os = "android")]
 mod android_media;
@@ -309,6 +311,37 @@ fn run_ui(
         if let Some(window) = weak.upgrade() {
             sync_navigation(&window, &app);
         }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_search_jiosaavn(move |query| {
+        if query.trim().is_empty() {
+            if let Some(window) = weak.upgrade() {
+                window.set_provider_search_results(ModelRc::new(VecModel::from(
+                    Vec::<TrackRow>::new(),
+                )));
+                window.set_provider_search_status(
+                    "Enter a song, artist, or album to search JioSaavn.".into(),
+                );
+            }
+            return;
+        }
+        let manager = app.borrow().providers().clone();
+        let (sender, receiver) = mpsc::channel();
+        let query = query.to_string();
+        std::thread::spawn(move || {
+            let result = manager
+                .search_blocking("jiosaavn", &query)
+                .map_err(|error| format!("JioSaavn search failed: {error:?}"));
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window
+                .set_provider_search_results(ModelRc::new(VecModel::from(Vec::<TrackRow>::new())));
+            window.set_provider_search_status("Searching JioSaavn…".into());
+        }
+        poll_provider_search(weak.clone(), receiver);
     });
 
     let weak = window.as_weak();
@@ -924,6 +957,38 @@ fn parse_optional_rule_number(value: &str) -> Result<Option<u32>, String> {
         .parse::<u32>()
         .map(Some)
         .map_err(|_| "Smart playlist rule values must be whole numbers".into())
+}
+
+fn poll_provider_search(
+    window: slint::Weak<MainWindow>,
+    receiver: Receiver<Result<Vec<Track>, String>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(75), move || {
+        match receiver.try_recv() {
+            Ok(Ok(tracks)) => {
+                if let Some(window) = window.upgrade() {
+                    let rows = track_rows_vec(&tracks, &[]);
+                    window.set_provider_search_results(ModelRc::new(VecModel::from(rows)));
+                    window.set_provider_search_status(
+                        format!("{} JioSaavn catalogue results", tracks.len()).into(),
+                    );
+                }
+            }
+            Ok(Err(error)) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_provider_search_status(error.into());
+                }
+            }
+            Err(TryRecvError::Empty) => poll_provider_search(window, receiver),
+            Err(TryRecvError::Disconnected) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_provider_search_status(
+                        "JioSaavn search worker stopped unexpectedly.".into(),
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn now_ms() -> u64 {

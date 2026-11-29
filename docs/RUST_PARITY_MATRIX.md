@@ -13,11 +13,11 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Area | Legacy source inventory | Rust inventory | Status |
 |---|---:|---:|---|
 | Android app module | 4 Kotlin/Java files under `app/src/main/java` | Rust app crate | Partial |
-| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 15 Rust source files across 7 crates | Incomplete |
+| Core Android app | 377 Kotlin/Java files; 102 files contain `@Composable` | 16 Rust source files across 7 crates | Incomplete |
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 82 unit tests across current crates after the 2026-11-29 local artist/album browsing work | Partial coverage only |
+| Rust tests | — | 86 unit tests across current crates after the 2026-11-29 JioSaavn provider work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -47,7 +47,7 @@ Reference roots:
 | TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Not migrated |
 | Watch onboarding, now playing, catalogue and settings | `platforms/wearos/.../wear/ui/` | Not migrated |
 
-The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, local Artists/Albums collections and details, Search, History, Favorites, a partial Settings hub with Appearance/Downloads/Playback pages, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
+The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, local Artists/Albums collections and details, Search with local results and asynchronous JioSaavn catalogue search, History, Favorites, a partial Settings hub with Appearance/Downloads/Playback pages, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
 
 ## Playback and audio
 
@@ -73,7 +73,7 @@ Reference roots: `core/app/src/main/java/com/music/audify/data/`, `auth/`, `sour
 |---|---|
 | Local MediaStore indexing and content URI access | Basic implementation; needs lifecycle and permission validation |
 | SQLite library, favourites, history, playlists, settings and legacy import | Partial implementation; basic migration tests exist |
-| YouTube/Innertube, JioSaavn and other music providers | Not migrated; Subsonic adapter is only a partial provider implementation |
+| YouTube/Innertube, JioSaavn and other music providers | Partial: JioSaavn Rust adapter implements catalogue search, response mapping, DES-ECB/PKCS5 media URL decryption, catalogue-confirmed 320 kbps URL selection, and stream metadata resolution. Runtime registers JioSaavn by default and Slint Search exposes asynchronous catalogue results. Stream-to-audio-engine playback is not connected yet. Subsonic remains a separate adapter. YouTube/Innertube, add-ons and remaining providers are not migrated |
 | Add-on/module sources, formats, runtime execution and source management | Not migrated |
 | Spotify/YouTube Music authentication and encrypted account sessions | Not migrated |
 | Lyrics sources, embedded lyrics, matching and caching | Not migrated beyond timeline model |
@@ -157,6 +157,14 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Collection grouping is deterministic and reports track counts; album rows retain their primary artist label. Artist matching is case-insensitive against the persisted primary artist field.
 - Added a Rust UI-layer test covering grouping, ordering, artist attribution, and track counts.
 - Validation: `cargo fmt --all`, `cargo test --workspace --offline` (82 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. This does not yet migrate remote catalogue detail pages, artist aliases, album artwork, shelves, folder browsing, sorting, or pinning.
+
+### 2026-11-29 — JioSaavn provider adapter and catalogue search UI
+
+- Added a Rust `JioSaavnProvider` using the existing provider trait and HTTP client stack. It implements `search.getResults` parsing, provider-qualified track IDs, artist/album/duration/artwork mapping, `song.getDetails`, and `StreamVariant` resolution.
+- Ported JioSaavn's DES-ECB/PKCS5 media URL decryption and catalogue-confirmed `_320` rendition selection, preserving signed URL query parameters and refusing known 48/96 kbps streams as non-upgrades.
+- Registered JioSaavn in the default Rust runtime and added a background-thread catalogue search action to the Slint Search screen. The UI clearly labels results as catalogue-only while stream-to-audio-engine playback remains unimplemented.
+- Added unit tests for response mapping, DES round-trip decryption, bitrate rendition selection/query preservation, invalid ciphertext, and foreign track IDs.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (86 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, and Android workspace checks for `aarch64-linux-android` and `x86_64-linux-android` passed. YouTube/Innertube, provider authentication, stream-to-player integration, downloads, and other sources remain open.
 
 ### 2026-11-29 — Rust-owned settings foundation and category pages
 
