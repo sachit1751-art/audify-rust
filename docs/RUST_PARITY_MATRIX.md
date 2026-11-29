@@ -62,7 +62,7 @@ Reference roots: `core/app/src/main/java/com/music/audify/playback/` and `core/a
 | Audio focus, noisy-route handling, Bluetooth and output device selection | Partial: the Android service requests/releases `AudioFocusRequest`, forwards permanent/transient/duck/gain events to Rust, and registers `ACTION_AUDIO_BECOMING_NOISY`. `AudioEngine` applies atomic output gain in the CPAL and Android AAudio callbacks; Rust reduces gain to 20% on `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` and restores the previous gain on focus gain. Transient focus loss pauses and resumes only if playback was active; permanent focus loss pauses without auto-resume; noisy-route events pause. Bluetooth device enumeration/routing, wired/USB output selection and physical-device tests remain unimplemented |
 | Crossfade, gapless, replay gain, DSP/equalizer and spatial processing | Not migrated or not parity-verified |
 | USB/bit-perfect/exclusive output and DAC capability negotiation | Not migrated |
-| Playback speed, seek, skip segments and advanced queue editing | Partial: occurrence-aware queue editing is implemented; the 2026-11-29 Rust slice adds normalized per-track skip-range domain logic, validated timestamp parsing, a versioned SQLite-settings payload, and a basic Now Playing range editor. Automatic playhead seeking, inline dual-handle timeline editing, per-range management, and full legacy migration are not implemented; do not count skip-segment playback as migrated |
+| Playback speed, seek, skip segments and advanced queue editing | Partial: occurrence-aware queue editing is implemented; Rust skip-range CRUD/editor and transactional legacy migration are implemented and tested. Decoder seek-control, automatic skip playback and the original inline dual-handle timeline remain unimplemented; do not count skip-segment playback as migrated |
 | Podcasts and long-form playback | Not migrated |
 
 ## Providers, accounts and data
@@ -243,6 +243,13 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added a basic Now Playing editor for adding and clearing ranges, with duration validation and display of saved ranges. This is not the original inline dual-handle timeline editor.
 - Added core and runtime tests for parsing, normalization, boundary behavior, per-track persistence, clear semantics, malformed data, and rejected writes.
 - Validation: `cargo fmt --all`; the full workspace suite passed before the final view-state assertion (152 tests), then `cargo test -p audify-core -p audify-runtime -p audify-app --offline` passed after final wiring (66 tests), and `cargo clippy --workspace --all-targets --offline -- -D warnings` passed after final wiring. `git diff --check` passed. This host currently has only `x86_64-pc-windows-msvc` installed, so Android target checks could not be rerun here. Automatic skip seeking is explicitly not implemented because `AudioEngine` has no decoder seek-control channel yet.
+
+### 2026-11-29 — Transactional legacy skip-range migration
+
+- Added `AudifyDatabase::migrate_legacy_skip_segments_setting`, called at `AppRuntime::new` before runtime state is exposed. It transactionally converts the imported `skip_segments_by_track` JSON to `rust_skip_segments_v1`, merges legacy-only track IDs, preserves existing Rust per-track values, and deliberately retains the original setting.
+- Migration marker `skip_segments_preferences_migration=complete` makes it idempotent. Malformed legacy or Rust JSON aborts and rolls back without setting the marker, allowing recovery rather than silently discarding user data. Empty legacy data completes safely without creating an empty Rust key.
+- Added a checked-in JSON fixture matching the original `AppSettings.kt` map-of-track-to-array-of-[start,end] format and regression tests for boundaries, multiple tracks, existing Rust values, idempotence, empty input, malformed legacy input and malformed target rollback. Runtime startup is also tested to expose migrated ranges immediately.
+- Validation at initial implementation checkpoint: `cargo test --workspace --offline` passed; `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all --check`, and `git diff --check` passed. Additional runtime/rollback regression tests were added afterward and are included in the next validation run.
 
 ### 2026-11-29 — YouTube authenticated Innertube session
 

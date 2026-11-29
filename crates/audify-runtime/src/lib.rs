@@ -88,6 +88,7 @@ pub struct AppRuntime {
 
 impl AppRuntime {
     pub fn new(database: AudifyDatabase) -> RuntimeResult<Self> {
+        database.migrate_legacy_skip_segments_setting()?;
         let mut playback = PlaybackSession::default();
         let saved_state = database.load_playback_state()?;
         let playback_speed = if let Some(saved) = &saved_state {
@@ -1071,6 +1072,34 @@ mod tests {
         let database = AudifyDatabase::in_memory().unwrap();
         database.save_track(&track("local:one")).unwrap();
         AppRuntime::new(database).unwrap()
+    }
+
+    #[test]
+    fn runtime_startup_migrates_legacy_skip_ranges_before_exposing_player_state() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        database.save_track(&track("local:one")).unwrap();
+        database
+            .set_setting(
+                "skip_segments_by_track",
+                r#"{"local:one":[[12345,23456],[40000,50000]]}"#,
+            )
+            .unwrap();
+        let mut app = AppRuntime::new(database).unwrap();
+        app.restored_track_id = Some(TrackId("local:one".into()));
+        assert_eq!(
+            app.view_state().unwrap().current_skip_segments,
+            vec![
+                SkipSegment {
+                    start_ms: 12_345,
+                    end_ms: 23_456
+                },
+                SkipSegment {
+                    start_ms: 40_000,
+                    end_ms: 50_000
+                },
+            ]
+        );
+        assert!(app.get_setting("skip_segments_by_track").unwrap().is_some());
     }
 
     #[test]

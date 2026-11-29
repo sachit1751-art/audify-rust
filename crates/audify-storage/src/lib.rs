@@ -1,6 +1,6 @@
 use audify_core::{
-    LyricLine, LyricWord, MusicLibrary, SmartPlaylistDefinition, SmartPlaylistEngine, Track,
-    TrackId,
+    LyricLine, LyricWord, MAX_SKIP_SEGMENTS_PER_TRACK, MusicLibrary, SkipSegment,
+    SmartPlaylistDefinition, SmartPlaylistEngine, Track, TrackId, normalize_skip_segments,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -1341,6 +1341,107 @@ impl AudifyDatabase {
             .optional()?)
     }
 
+    /// One-time, transactional conversion of the Android SharedPreferences JSON
+    /// into the Rust-owned settings key. The legacy key is deliberately retained.
+    /// Existing Rust entries win on a per-track basis; legacy-only tracks are merged.
+    pub fn migrate_legacy_skip_segments_setting(&self) -> StorageResult<bool> {
+        let tx = self.connection.unchecked_transaction()?;
+        let migrated: Option<String> = tx
+            .query_row(
+                "SELECT value FROM rust_schema_meta WHERE key='skip_segments_preferences_migration'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if migrated.as_deref() == Some("complete") {
+            return Ok(false);
+        }
+
+        let legacy_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='skip_segments_by_track'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let rust_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='rust_skip_segments_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let had_rust_setting = rust_raw.is_some();
+        let mut rust_map = match rust_raw {
+            Some(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|_| {
+                    StorageError::InvalidValue("Rust skip-range settings contain malformed JSON")
+                })?
+                .as_object()
+                .cloned()
+                .ok_or(StorageError::InvalidValue(
+                    "Rust skip-range settings must be a JSON object",
+                ))?,
+            None => serde_json::Map::new(),
+        };
+
+        if let Some(raw) = legacy_raw {
+            let legacy = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
+                StorageError::InvalidValue("legacy skip-range settings contain malformed JSON")
+            })?;
+            let legacy_map = legacy.as_object().ok_or(StorageError::InvalidValue(
+                "legacy skip-range settings must be a JSON object",
+            ))?;
+            for (track_id, raw_ranges) in legacy_map {
+                if rust_map.contains_key(track_id) {
+                    continue;
+                }
+                let Some(ranges) = raw_ranges.as_array() else {
+                    continue;
+                };
+                let parsed = ranges
+                    .iter()
+                    .filter_map(|pair| {
+                        let pair = pair.as_array()?;
+                        if pair.len() < 2 {
+                            return None;
+                        }
+                        Some(SkipSegment {
+                            start_ms: pair[0].as_u64()?,
+                            end_ms: pair[1].as_u64()?,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let normalized = normalize_skip_segments(&parsed)
+                    .into_iter()
+                    .take(MAX_SKIP_SEGMENTS_PER_TRACK)
+                    .map(|range| {
+                        serde_json::Value::Array(vec![range.start_ms.into(), range.end_ms.into()])
+                    })
+                    .collect::<Vec<_>>();
+                if !normalized.is_empty() {
+                    rust_map.insert(track_id.clone(), serde_json::Value::Array(normalized));
+                }
+            }
+        }
+
+        if !rust_map.is_empty() || had_rust_setting {
+            tx.execute(
+                "INSERT INTO settings(key,value) VALUES('rust_skip_segments_v1',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::Value::Object(rust_map).to_string()],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO rust_schema_meta(key,value) VALUES('skip_segments_preferences_migration','complete')
+             ON CONFLICT(key) DO UPDATE SET value='complete'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn save_download(&self, record: &DownloadRecord) -> StorageResult<()> {
         let downloaded = i64::try_from(record.bytes_downloaded).map_err(|_| {
             StorageError::InvalidValue("download byte count exceeds SQLite integer range")
@@ -2011,6 +2112,98 @@ mod tests {
             !db.import_legacy_settings_preferences_xml(Some(xml))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_skip_ranges_migrate_from_original_appsettings_json_fixture_once() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let fixture = include_str!("../tests/fixtures/legacy_skip_segments_by_track.json");
+        db.set_setting("skip_segments_by_track", fixture).unwrap();
+        assert!(db.migrate_legacy_skip_segments_setting().unwrap());
+        let migrated: serde_json::Value = serde_json::from_str(
+            db.get_setting("rust_skip_segments_v1")
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            migrated["yt:fixture-track"],
+            serde_json::json!([[12_345, 23_456], [40_000, 50_000]])
+        );
+        assert_eq!(
+            migrated["local:second-track"],
+            serde_json::json!([[1_000, 2_500]])
+        );
+        assert_eq!(
+            db.get_setting("skip_segments_by_track").unwrap().as_deref(),
+            Some(fixture)
+        );
+        assert!(!db.migrate_legacy_skip_segments_setting().unwrap());
+    }
+
+    #[test]
+    fn legacy_skip_range_migration_preserves_existing_rust_entries_and_merges_missing_tracks() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        db.set_setting(
+            "skip_segments_by_track",
+            r#"{"track:existing":[[100,200]],"track:legacy":[[300,500]]}"#,
+        )
+        .unwrap();
+        db.set_setting(
+            "rust_skip_segments_v1",
+            r#"{"track:existing":[[10,20]],"track:rust-only":[[700,900]]}"#,
+        )
+        .unwrap();
+        assert!(db.migrate_legacy_skip_segments_setting().unwrap());
+        let migrated: serde_json::Value = serde_json::from_str(
+            db.get_setting("rust_skip_segments_v1")
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrated["track:existing"], serde_json::json!([[10, 20]]));
+        assert_eq!(migrated["track:legacy"], serde_json::json!([[300, 500]]));
+        assert_eq!(migrated["track:rust-only"], serde_json::json!([[700, 900]]));
+    }
+
+    #[test]
+    fn empty_legacy_skip_ranges_complete_migration_without_creating_a_rust_setting() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        db.set_setting("skip_segments_by_track", "{}").unwrap();
+        assert!(db.migrate_legacy_skip_segments_setting().unwrap());
+        assert_eq!(db.get_setting("rust_skip_segments_v1").unwrap(), None);
+        assert!(!db.migrate_legacy_skip_segments_setting().unwrap());
+    }
+
+    #[test]
+    fn malformed_legacy_skip_ranges_roll_back_without_marking_migration_complete() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        db.set_setting("skip_segments_by_track", "{not-json")
+            .unwrap();
+        assert!(db.migrate_legacy_skip_segments_setting().is_err());
+        assert_eq!(db.get_setting("rust_skip_segments_v1").unwrap(), None);
+        assert!(db.migrate_legacy_skip_segments_setting().is_err());
+    }
+
+    #[test]
+    fn malformed_rust_skip_setting_rolls_back_legacy_merge_and_keeps_both_values() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        db.set_setting("skip_segments_by_track", r#"{"track:one":[[100,200]]}"#)
+            .unwrap();
+        db.set_setting("rust_skip_segments_v1", "broken-rust-json")
+            .unwrap();
+        assert!(db.migrate_legacy_skip_segments_setting().is_err());
+        assert_eq!(
+            db.get_setting("skip_segments_by_track").unwrap().as_deref(),
+            Some(r#"{"track:one":[[100,200]]}"#)
+        );
+        assert_eq!(
+            db.get_setting("rust_skip_segments_v1").unwrap().as_deref(),
+            Some("broken-rust-json")
+        );
+        assert!(db.migrate_legacy_skip_segments_setting().is_err());
     }
 
     #[test]
