@@ -72,6 +72,31 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_open_settings_category(move |category| {
+        app.borrow_mut().open_route(AppRoute::SettingsSection {
+            category: category.to_string(),
+        });
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_setting_changed(move |key, value| {
+        let key = key.to_string();
+        let value = value.to_string();
+        let result = app.borrow().set_setting(&key, &value);
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window.set_scan_status(format!("Could not save setting: {error:?}").into());
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_open_smart_playlists(move || {
         app.borrow_mut().open_route(AppRoute::SmartPlaylists);
         if let Some(window) = weak.upgrade() {
@@ -485,6 +510,43 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
     };
     window.set_current_route(route.into());
     window.set_show_listen_together(runtime.show_listen_together_tab().unwrap_or(false));
+    window.set_settings_theme_mode(
+        runtime
+            .get_setting("theme_mode")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "DARK".into())
+            .to_ascii_lowercase()
+            .into(),
+    );
+    window.set_settings_wifi_only_downloads(
+        runtime
+            .get_setting("wifi_only_downloads")
+            .ok()
+            .flatten()
+            .is_none_or(|value| value.eq_ignore_ascii_case("true")),
+    );
+    window.set_settings_auto_download_liked(
+        runtime
+            .get_setting("auto_download_liked_songs")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+    );
+    window.set_settings_download_liked(
+        runtime
+            .get_setting("download_liked_songs")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+    );
+    window.set_settings_crossfade_on_skip(
+        runtime
+            .get_setting("crossfade_on_skip")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+    );
     window.set_library_items(track_rows(&state.library, &state.favorites));
     let playlist_rows = state
         .playlists

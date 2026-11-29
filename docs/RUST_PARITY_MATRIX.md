@@ -17,7 +17,7 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 77 unit tests across current crates after the 2026-11-29 favorites work | Partial coverage only |
+| Rust tests | — | 78 unit tests across current crates after the 2026-11-29 settings UI work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -38,7 +38,7 @@ Reference roots:
 | Full player, mini-player, landscape player, queue editing | `sharedUi/.../ui/player/` | Partial; basic transport controls and queue listing |
 | Synchronized lyrics, provider selection, offset/speed, share, translation and presentation | `sharedUi/.../ui/player/`, `core/.../data/lyrics/` | Partial; timeline model and basic text view |
 | Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
-| Settings categories, settings search, controls and dialogs | `core/.../ui/screens/SettingsSheet.kt` | Not migrated |
+| Settings categories, settings search, controls and dialogs | `core/.../ui/screens/SettingsSheet.kt` | Partial: Settings tab lists the original category structure but only Downloads, Playback, and Appearance are currently exposed as working category pages. Theme mode is persisted and changes Slint light/dark surfaces; Wi-Fi-only downloads, liked-song download preferences, and crossfade-on-skip are persisted controls only. Search, choice pages, theme packs/custom themes, all remaining categories, and the underlying download/crossfade execution are not migrated |
 | Account, scrobbling, profile, Discord, Spotify auth | `core/.../ui/screens/` and `core/.../auth/` | Not migrated |
 | Downloads, smart playlists, podcasts, history, equalizer, replay | `core/.../ui/screens/` and feature packages | Partial: local history screen (Home entry, recent-first local 500-item list, play action); smart-playlist rule engine, SQLite persistence, legacy SharedPreferences import, and basic liked-only create/open/pause/confirmed-delete UI. Remote account history, history retry/error/long-press/swipe actions, full smart-playlist editor/artist/date filters/recommendations/account sync, and the other listed features remain open |
 | Listen Together rooms, invites, members and host controls | `core/.../ui/screens/ListenTogether*` | Route/model only; no functional UI or service |
@@ -47,7 +47,7 @@ Reference roots:
 | TV navigation, focus, dialogs and screen layouts | `platforms/tv/.../ui/tv/` | Not migrated |
 | Watch onboarding, now playing, catalogue and settings | `platforms/wearos/.../wear/ui/` | Not migrated |
 
-The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, Search, History, Favorites, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
+The current Slint UI in `crates/audify-app/ui/main.slint` exposes Home, Explore, Library, Search, History, Favorites, a partial Settings hub with Appearance/Downloads/Playback pages, Now Playing, Queue, Lyrics, local Playlist, and basic Smart Playlists surfaces. This is still only a small subset of the original UI. Route labels in Rust are not evidence that the corresponding screen exists.
 
 ## Playback and audio
 
@@ -141,3 +141,11 @@ Do not remove legacy source until the relevant feature group passes this definit
 - Added a Library entry to a dedicated Favorites route in Slint. The screen lists persisted liked tracks with play and unlike actions; changes continue to flow through the Rust runtime and SQLite store.
 - Added route/back-stack coverage for Favorites.
 - Validation: `cargo fmt --all`, `cargo test --workspace --offline` (77 tests), and `git diff --check` passed. Full artwork, original row gestures, sorting, and accessibility parity remain open.
+
+### 2026-11-29 — Rust-owned settings foundation and category pages
+
+- Added a Settings tab hub and navigable Appearance, Downloads, and Playback category pages in `crates/audify-app/ui/main.slint`, wired through typed Rust navigation callbacks in `crates/audify-app/src/lib.rs`.
+- Appearance's System/Light/Dark selection persists to the original `theme_mode` key and updates Slint's light/dark surface, text, and selected-surface palette. System currently uses the dark palette until Android system-appearance integration is implemented.
+- Migrated the original preference keys `wifi_only_downloads`, `auto_download_liked_songs`, `download_liked_songs`, and `crossfade_on_skip` into actual persisted UI controls. These are preferences only: download scheduling/transfer and crossfade DSP are not yet connected and are explicitly not counted as implemented.
+- Added `AppRuntime::get_setting` and a runtime round-trip test for the Rust-owned settings store.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (78 tests), `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `git diff --check` passed. Other original settings pages, search, theme packs, dialogs, accessibility semantics, and platform-specific behaviour remain incomplete.

@@ -163,6 +163,11 @@ export component MainWindow inherits Window {
 
     in-out property <string> selected-tab: "Home";
     in-out property <string> current-route: "";
+    in-out property <string> settings-theme-mode: "system";
+    in-out property <bool> settings-wifi-only-downloads: false;
+    in-out property <bool> settings-auto-download-liked: false;
+    in-out property <bool> settings-download-liked: false;
+    in-out property <bool> settings-crossfade-on-skip: false;
     in-out property <string> empty-state: "";
     in-out property <bool> loading: false;
     in-out property <bool> show-listen-together: false;
@@ -196,12 +201,12 @@ export component MainWindow inherits Window {
     in-out property <string> track-title: "";
     in-out property <string> artist-name: "";
     in-out property <float> playback-progress: 0;
-    in-out property <color> app-background: #0d0e11;
-    in-out property <color> app-surface: #191b20;
-    in-out property <color> app-accent: #a6c5ff;
-    in-out property <color> app-text: #f4f4f6;
-    in-out property <color> app-muted-text: #9699a1;
-    in-out property <color> app-selected-surface: #292d35;
+    in property <color> app-background: settings-theme-mode == "light" ? #f6f6f8 : #0d0e11;
+    in property <color> app-surface: settings-theme-mode == "light" ? #ffffff : #191b20;
+    in property <color> app-accent: settings-theme-mode == "light" ? #315caa : #a6c5ff;
+    in property <color> app-text: settings-theme-mode == "light" ? #17191d : #f4f4f6;
+    in property <color> app-muted-text: settings-theme-mode == "light" ? #5d626c : #9699a1;
+    in property <color> app-selected-surface: settings-theme-mode == "light" ? #e6eaf2 : #292d35;
 
     callback tab-selected(string);
     callback search-clicked();
@@ -234,6 +239,8 @@ export component MainWindow inherits Window {
     callback open-smart-playlist(string);
     callback toggle-smart-playlist(string, bool);
     callback delete-smart-playlist(string);
+    callback open-settings-category(string);
+    callback setting-changed(string, string);
 
     VerticalBox {
         padding: 0px;
@@ -513,6 +520,54 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
+                if root.current-route == "" && root.selected-tab == "Settings" : VerticalBox {
+                    spacing: 10px;
+                    Text { text: "Settings"; color: root.app-text; font-size: 21px; font-weight: 700; }
+                    Text { text: "Configure your Audify experience"; color: root.app-muted-text; font-size: 13px; }
+                    for category in ["Downloads", "Playback", "Appearance"] : Rectangle {
+                        height: 54px;
+                        background: root.app-surface;
+                        border-radius: 10px;
+                        HorizontalBox {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Text { text: category; color: root.app-text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: "›"; color: root.app-muted-text; font-size: 22px; vertical-alignment: center; }
+                        }
+                        TouchArea { width: parent.width; height: parent.height; clicked => { root.open-settings-category(category); } }
+                    }
+                    Text { text: "Additional settings categories are being migrated; they are intentionally not shown as working controls yet."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
+                }
+                if root.current-route == "Appearance" : VerticalBox {
+                    spacing: 12px;
+                    Text { text: "Theme"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                    Text { text: "Choose how Audify follows your device appearance."; color: root.app-muted-text; font-size: 12px; wrap: word-wrap; }
+                    HorizontalBox {
+                        spacing: 6px;
+                        Button { text: "System"; clicked => { root.setting-changed("theme_mode", "system"); } }
+                        Button { text: "Light"; clicked => { root.setting-changed("theme_mode", "light"); } }
+                        Button { text: "Dark"; clicked => { root.setting-changed("theme_mode", "dark"); } }
+                    }
+                    Text { text: "Current: " + root.settings-theme-mode; color: root.app-accent; font-size: 12px; }
+                }
+                if root.current-route == "Downloads" : VerticalBox {
+                    spacing: 12px;
+                    Text { text: "Download behaviour"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                    Text { text: "Wi-Fi only downloads"; color: root.app-text; font-size: 14px; }
+                    Button { text: root.settings-wifi-only-downloads ? "Enabled" : "Disabled"; clicked => { root.setting-changed("wifi_only_downloads", root.settings-wifi-only-downloads ? "false" : "true"); } }
+                    Text { text: "Automatically download liked songs"; color: root.app-text; font-size: 14px; }
+                    Button { text: root.settings-auto-download-liked ? "Enabled" : "Disabled"; clicked => { root.setting-changed("auto_download_liked_songs", root.settings-auto-download-liked ? "false" : "true"); } }
+                    Text { text: "Keep liked songs offline"; color: root.app-text; font-size: 14px; }
+                    Button { text: root.settings-download-liked ? "Enabled" : "Disabled"; clicked => { root.setting-changed("download_liked_songs", root.settings-download-liked ? "false" : "true"); } }
+                    Text { text: "These preferences are saved locally. Download scheduling and transfer execution are not yet migrated."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
+                }
+                if root.current-route == "Playback" : VerticalBox {
+                    spacing: 12px;
+                    Text { text: "Playback behaviour"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                    Text { text: "Crossfade when skipping tracks"; color: root.app-text; font-size: 14px; }
+                    Button { text: root.settings-crossfade-on-skip ? "Enabled" : "Disabled"; clicked => { root.setting-changed("crossfade_on_skip", root.settings-crossfade-on-skip ? "false" : "true"); } }
+                    Text { text: "The preference is persisted. Crossfade audio processing is not yet migrated."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
                 }
                 if root.current-route == "" && root.selected-tab == "Explore" : VerticalBox {
                     spacing: 12px;

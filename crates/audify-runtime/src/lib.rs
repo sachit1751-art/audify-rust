@@ -309,6 +309,10 @@ impl AppRuntime {
         Ok(())
     }
 
+    pub fn get_setting(&self, key: &str) -> RuntimeResult<Option<String>> {
+        Ok(self.database.get_setting(key)?)
+    }
+
     pub fn set_lyrics(&mut self, lines: Vec<LyricLine>) {
         let offset = self.lyrics.offset_ms();
         let speed = self.lyrics.speed_percent();
@@ -909,6 +913,29 @@ mod tests {
         app.set_setting("show_listen_together_tab_v2", "true")
             .unwrap();
         assert!(app.show_listen_together_tab().unwrap());
+    }
+
+    #[test]
+    fn settings_controls_round_trip_through_the_rust_owned_store() {
+        let app = runtime();
+        app.set_setting("theme_mode", "LIGHT").unwrap();
+        app.set_setting("wifi_only_downloads", "false").unwrap();
+        app.set_setting("auto_download_liked_songs", "true")
+            .unwrap();
+        assert_eq!(
+            app.get_setting("theme_mode").unwrap().as_deref(),
+            Some("LIGHT")
+        );
+        assert_eq!(
+            app.get_setting("wifi_only_downloads").unwrap().as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            app.get_setting("auto_download_liked_songs")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
     }
 
     #[test]
