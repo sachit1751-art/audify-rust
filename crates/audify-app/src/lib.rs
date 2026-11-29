@@ -22,6 +22,8 @@ enum ProviderDownloadMessage {
 }
 
 #[cfg(target_os = "android")]
+mod android_download_service;
+#[cfg(target_os = "android")]
 mod android_media;
 #[cfg(target_os = "android")]
 mod android_media_session;
@@ -30,6 +32,64 @@ mod android_media_session;
 type PlatformApp = slint::android::AndroidApp;
 #[cfg(not(target_os = "android"))]
 type PlatformApp = ();
+
+#[derive(Clone, Default)]
+struct DownloadNotifier {
+    #[cfg(target_os = "android")]
+    service: Option<Rc<android_download_service::AndroidDownloadService>>,
+}
+
+impl DownloadNotifier {
+    fn new(platform_app: Option<&PlatformApp>) -> Self {
+        #[cfg(target_os = "android")]
+        {
+            let service = platform_app.and_then(|app| {
+                match android_download_service::AndroidDownloadService::new(app) {
+                    Ok(service) => Some(Rc::new(service)),
+                    Err(error) => {
+                        eprintln!("Audify: Android download service unavailable: {error}");
+                        None
+                    }
+                }
+            });
+            Self { service }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = platform_app;
+            Self::default()
+        }
+    }
+
+    fn start(&self, title: &str, cancel: Arc<AtomicBool>) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        if let Some(service) = &self.service {
+            return service.start(title, cancel);
+        }
+        let _ = (title, cancel);
+        Ok(())
+    }
+
+    fn update(&self, title: &str, downloaded: u64, total: Option<u64>) {
+        #[cfg(target_os = "android")]
+        if let Some(service) = &self.service
+            && let Err(error) = service.update(title, downloaded, total)
+        {
+            eprintln!("Audify: download notification update failed: {error}");
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = (title, downloaded, total);
+    }
+
+    fn stop(&self) {
+        #[cfg(target_os = "android")]
+        if let Some(service) = &self.service
+            && let Err(error) = service.stop()
+        {
+            eprintln!("Audify: could not stop download foreground service: {error}");
+        }
+    }
+}
 
 slint::include_modules!();
 
@@ -50,6 +110,7 @@ fn run_ui(
         .expect("failed to reconcile provider download cache");
     let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
     let active_download_cancel = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
+    let download_notifier = DownloadNotifier::new(platform_app.as_ref());
     #[cfg(target_os = "android")]
     let media_session =
         platform_app.as_ref().and_then(
@@ -431,6 +492,7 @@ fn run_ui(
     let provider_tracks_for_play = Rc::clone(&provider_tracks);
     let provider_cache_for_play = provider_cache_directory.clone();
     let active_download_for_play = Rc::clone(&active_download_cancel);
+    let notifier_for_play = download_notifier.clone();
     window.on_provider_track_selected(move |track_id| {
         let Some(track) = provider_tracks_for_play
             .borrow()
@@ -468,6 +530,10 @@ fn run_ui(
         let worker_track = track.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         *active_download_for_play.borrow_mut() = Some(Arc::clone(&cancel));
+        if let Err(error) = notifier_for_play.start(&track.title, Arc::clone(&cancel)) {
+            eprintln!("Audify: could not start download foreground service: {error}");
+        }
+        let notification_title = track.title.clone();
         let worker_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let progress_sender = sender.clone();
@@ -498,6 +564,8 @@ fn run_ui(
             Rc::clone(&app),
             provider_cache_for_play.clone(),
             Rc::clone(&active_download_for_play),
+            notifier_for_play.clone(),
+            notification_title,
         );
     });
 
@@ -505,6 +573,7 @@ fn run_ui(
     let app = Rc::clone(&runtime);
     let provider_cache_for_resume = provider_cache_directory.clone();
     let active_download_for_resume = Rc::clone(&active_download_cancel);
+    let notifier_for_resume = download_notifier.clone();
     window.on_resume_downloaded_track(move |track_id| {
         if active_download_for_resume.borrow().is_some() {
             if let Some(window) = weak.upgrade() {
@@ -538,6 +607,10 @@ fn run_ui(
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         *active_download_for_resume.borrow_mut() = Some(Arc::clone(&cancel));
+        if let Err(error) = notifier_for_resume.start(&track.title, Arc::clone(&cancel)) {
+            eprintln!("Audify: could not start download foreground service: {error}");
+        }
+        let notification_title = track.title.clone();
         let worker_cancel = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let progress_sender = sender.clone();
@@ -566,6 +639,8 @@ fn run_ui(
             Rc::clone(&app),
             provider_cache_for_resume.clone(),
             Rc::clone(&active_download_for_resume),
+            notifier_for_resume.clone(),
+            notification_title,
         );
     });
 
@@ -1343,7 +1418,6 @@ fn run_ui(
         poll_media_commands(
             window.as_weak(),
             Rc::clone(&runtime),
-            Rc::clone(session),
             commands,
             Rc::new(std::cell::Cell::new(false)),
             Rc::new(std::cell::Cell::new(None)),
@@ -1417,7 +1491,6 @@ fn schedule_media_session(
 fn poll_media_commands(
     window: slint::Weak<MainWindow>,
     app: Rc<RefCell<AppRuntime>>,
-    session: Rc<android_media_session::AndroidMediaSession>,
     receiver: Receiver<android_media_session::MediaCommand>,
     focus_paused: Rc<std::cell::Cell<bool>>,
     ducked_volume: Rc<std::cell::Cell<Option<f32>>>,
@@ -1484,12 +1557,10 @@ fn poll_media_commands(
                 }
             }
         }
-        if changed {
-            if let Some(window) = window.upgrade() {
-                sync_navigation(&window, &app.borrow());
-            }
+        if changed && let Some(window) = window.upgrade() {
+            sync_navigation(&window, &app.borrow());
         }
-        poll_media_commands(window, app, session, receiver, focus_paused, ducked_volume);
+        poll_media_commands(window, app, receiver, focus_paused, ducked_volume);
     });
 }
 
@@ -1950,19 +2021,31 @@ fn poll_provider_download(
     app: Rc<RefCell<AppRuntime>>,
     cache_directory: std::path::PathBuf,
     active_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    notifier: DownloadNotifier,
+    notification_title: String,
 ) {
     slint::Timer::single_shot(Duration::from_millis(75), move || {
         match receiver.try_recv() {
             Ok(ProviderDownloadMessage::Progress { downloaded, total }) => {
+                notifier.update(&notification_title, downloaded, total);
                 if let Some(window) = window.upgrade() {
                     window.set_download_progress_text(
                         format_download_progress(downloaded, total).into(),
                     );
                 }
-                poll_provider_download(window, receiver, app, cache_directory, active_cancel);
+                poll_provider_download(
+                    window,
+                    receiver,
+                    app,
+                    cache_directory,
+                    active_cancel,
+                    notifier,
+                    notification_title,
+                );
             }
             Ok(ProviderDownloadMessage::Finished(Ok((track, path)))) => {
                 *active_cancel.borrow_mut() = None;
+                notifier.stop();
                 let mut app = app.borrow_mut();
                 let result = app.play_cached_provider_track(&track, &path);
                 if result.is_ok() {
@@ -1982,6 +2065,7 @@ fn poll_provider_download(
             }
             Ok(ProviderDownloadMessage::Finished(Err(error))) => {
                 *active_cancel.borrow_mut() = None;
+                notifier.stop();
                 let _ = app.borrow().reconcile_downloads_in(&cache_directory);
                 if let Some(window) = window.upgrade() {
                     window.set_download_active(false);
@@ -1989,11 +2073,18 @@ fn poll_provider_download(
                     sync_navigation(&window, &app.borrow());
                 }
             }
-            Err(TryRecvError::Empty) => {
-                poll_provider_download(window, receiver, app, cache_directory, active_cancel)
-            }
+            Err(TryRecvError::Empty) => poll_provider_download(
+                window,
+                receiver,
+                app,
+                cache_directory,
+                active_cancel,
+                notifier,
+                notification_title,
+            ),
             Err(TryRecvError::Disconnected) => {
                 *active_cancel.borrow_mut() = None;
+                notifier.stop();
                 if let Some(window) = window.upgrade() {
                     window.set_download_active(false);
                     window.set_provider_search_status(

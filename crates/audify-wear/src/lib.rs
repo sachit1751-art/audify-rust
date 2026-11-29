@@ -361,11 +361,10 @@ fn schedule_snapshot(
     let (sender, receiver) = mpsc::channel();
     let worker_link = link.clone();
     std::thread::spawn(move || {
-        let result = worker_link.snapshot().map(|snapshot| {
+        let result = worker_link.snapshot().inspect(|snapshot| {
             if request_initial_sync && snapshot.link == LinkState::Connected && !snapshot.heard {
                 let _ = worker_link.send_command(CMD_SYNC, "");
             }
-            snapshot
         });
         let _ = sender.send(result);
     });

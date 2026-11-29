@@ -669,9 +669,9 @@ unsafe extern "C" fn android_audio_callback(
     let state = unsafe { &mut *(user_data.cast::<AndroidCallbackState>()) };
     let sample_count = num_frames as usize * state.channels;
     let output = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), sample_count) };
-    if flush_output_for_seek(&mut state.consumer, &state.seek) {
-        output.fill(0.0);
-    } else if state.paused.load(Ordering::Relaxed) {
+    if flush_output_for_seek(&mut state.consumer, &state.seek)
+        || state.paused.load(Ordering::Relaxed)
+    {
         output.fill(0.0);
     } else {
         let volume = f32::from_bits(state.volume.load(Ordering::Relaxed));
