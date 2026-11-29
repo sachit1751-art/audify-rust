@@ -1204,6 +1204,7 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
                     format_bytes(download.bytes_downloaded),
                     download.state
                 )),
+                playable: download.state == "completed",
             })
         })
         .collect::<Vec<_>>();

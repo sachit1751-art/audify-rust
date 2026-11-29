@@ -110,7 +110,7 @@ impl AppRuntime {
         {
             let _ = lyrics.set_speed_percent(speed);
         }
-        Ok(Self {
+        let app = Self {
             database,
             navigator: AppNavigator::default(),
             playback,
@@ -123,7 +123,9 @@ impl AppRuntime {
             restored_track_id,
             restored_position_ms,
             lyrics,
-        })
+        };
+        app.reconcile_downloads()?;
+        Ok(app)
     }
 
     pub fn database(&self) -> &AudifyDatabase {
@@ -266,6 +268,12 @@ impl AppRuntime {
         let bytes = std::fs::metadata(cached_path)
             .map_err(StorageError::Io)?
             .len();
+        if bytes == 0 || !cached_path.is_file() {
+            return Err(StorageError::InvalidValue(
+                "completed download must be a non-empty regular file",
+            )
+            .into());
+        }
         self.database.save_download(&DownloadRecord {
             track_id: track.id.clone(),
             destination: cached_path.to_string_lossy().into_owned(),
@@ -276,7 +284,71 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Repairs download records after an interrupted process or missing cache
+    /// file. Partial files are retained and their actual size is restored so a
+    /// provider retry can resume; signed stream URLs are never persisted.
+    pub fn reconcile_downloads(&self) -> RuntimeResult<usize> {
+        let mut changed = 0;
+        for mut record in self.database.list_downloads()? {
+            let destination = Path::new(&record.destination);
+            let partial = download_partial_path(destination);
+            let next = match record.state.as_str() {
+                "completed" => match std::fs::metadata(destination) {
+                    Ok(metadata) => {
+                        let actual = metadata.len();
+                        if !metadata.is_file()
+                            || actual == 0
+                            || actual != record.bytes_downloaded
+                            || record.total_bytes.is_some_and(|total| total != actual)
+                        {
+                            Some(("corrupt", record.bytes_downloaded, record.total_bytes))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::metadata(&partial) {
+                            Ok(metadata) => {
+                                Some(("interrupted", metadata.len(), record.total_bytes))
+                            }
+                            Err(partial_error)
+                                if partial_error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                Some(("missing", record.bytes_downloaded, record.total_bytes))
+                            }
+                            Err(partial_error) => {
+                                return Err(StorageError::Io(partial_error).into());
+                            }
+                        }
+                    }
+                    Err(error) => return Err(StorageError::Io(error).into()),
+                },
+                "downloading" | "interrupted" => match std::fs::metadata(&partial) {
+                    Ok(metadata) => Some(("interrupted", metadata.len(), record.total_bytes)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Some(("failed", record.bytes_downloaded, record.total_bytes))
+                    }
+                    Err(error) => return Err(StorageError::Io(error).into()),
+                },
+                _ => None,
+            };
+            if let Some((state, bytes_downloaded, total_bytes)) = next
+                && (record.state != state
+                    || record.bytes_downloaded != bytes_downloaded
+                    || record.total_bytes != total_bytes)
+            {
+                record.state = state.into();
+                record.bytes_downloaded = bytes_downloaded;
+                record.total_bytes = total_bytes;
+                self.database.save_download(&record)?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     pub fn play_downloaded_track(&mut self, track_id: &TrackId) -> RuntimeResult<u64> {
+        self.reconcile_downloads()?;
         let download = self
             .database
             .load_download(track_id)?
@@ -302,6 +374,13 @@ impl AppRuntime {
         let path = Path::new(&download.destination);
         if path.is_file() {
             std::fs::remove_file(path).map_err(StorageError::Io)?;
+        }
+        let partial = download_partial_path(path);
+        let metadata = download_partial_metadata_path(path);
+        for artifact in [partial, metadata] {
+            if artifact.is_file() {
+                std::fs::remove_file(artifact).map_err(StorageError::Io)?;
+            }
         }
         Ok(self.database.remove_download(track_id)?)
     }
@@ -799,6 +878,18 @@ fn stream_extension(mime_type: &str) -> &'static str {
         "audio/wav" | "audio/wave" => "wav",
         _ => "audio",
     }
+}
+
+fn download_partial_path(destination: &Path) -> std::path::PathBuf {
+    let mut path = destination.as_os_str().to_os_string();
+    path.push(".partial");
+    path.into()
+}
+
+fn download_partial_metadata_path(destination: &Path) -> std::path::PathBuf {
+    let mut path = download_partial_path(destination).into_os_string();
+    path.push(".meta");
+    path.into()
 }
 
 #[cfg(test)]
@@ -1332,6 +1423,88 @@ mod tests {
         assert_eq!(record.total_bytes, Some(18));
         assert_eq!(record.destination, path.to_string_lossy());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn startup_reconciles_missing_and_corrupt_completed_downloads() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        let missing = track("jiosaavn:missing-download");
+        let corrupt = track("jiosaavn:corrupt-download");
+        database.save_track(&missing).unwrap();
+        database.save_track(&corrupt).unwrap();
+        let missing_path = std::env::temp_dir().join(format!(
+            "audify-missing-{}-{}.m4a",
+            std::process::id(),
+            now_ms()
+        ));
+        let corrupt_path = std::env::temp_dir().join(format!(
+            "audify-corrupt-{}-{}.m4a",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::write(&corrupt_path, b"bad").unwrap();
+        for (track, path) in [(&missing, &missing_path), (&corrupt, &corrupt_path)] {
+            database
+                .save_download(&DownloadRecord {
+                    track_id: track.id.clone(),
+                    destination: path.to_string_lossy().into_owned(),
+                    state: "completed".into(),
+                    bytes_downloaded: 8,
+                    total_bytes: Some(8),
+                })
+                .unwrap();
+        }
+        let app = AppRuntime::new(database).unwrap();
+        assert_eq!(
+            app.database()
+                .load_download(&missing.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "missing"
+        );
+        assert_eq!(
+            app.database()
+                .load_download(&corrupt.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "corrupt"
+        );
+        let _ = std::fs::remove_file(corrupt_path);
+    }
+
+    #[test]
+    fn startup_recovers_interrupted_download_size_and_removal_cleans_partial_files() {
+        let database = AudifyDatabase::in_memory().unwrap();
+        let track = track("jiosaavn:interrupted-download");
+        database.save_track(&track).unwrap();
+        let destination = std::env::temp_dir().join(format!(
+            "audify-interrupted-{}-{}.m4a",
+            std::process::id(),
+            now_ms()
+        ));
+        let partial = download_partial_path(&destination);
+        let metadata = download_partial_metadata_path(&destination);
+        std::fs::write(&partial, b"partial").unwrap();
+        std::fs::write(&metadata, "etag:\"stable\"").unwrap();
+        database
+            .save_download(&DownloadRecord {
+                track_id: track.id.clone(),
+                destination: destination.to_string_lossy().into_owned(),
+                state: "downloading".into(),
+                bytes_downloaded: 2,
+                total_bytes: Some(10),
+            })
+            .unwrap();
+
+        let app = AppRuntime::new(database).unwrap();
+        let recovered = app.database().load_download(&track.id).unwrap().unwrap();
+        assert_eq!(recovered.state, "interrupted");
+        assert_eq!(recovered.bytes_downloaded, 7);
+        assert!(app.remove_download(&track.id).unwrap());
+        assert!(!partial.exists());
+        assert!(!metadata.exists());
     }
 
     #[test]

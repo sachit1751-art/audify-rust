@@ -32,6 +32,7 @@ export struct DownloadRow {
     title: string,
     artist: string,
     details: string,
+    playable: bool,
 }
 
 export struct QueueRow {
@@ -677,7 +678,7 @@ export component MainWindow inherits Window {
                 if root.current-route == "Download Manager" : VerticalBox {
                     spacing: 10px;
                     Text { text: "Offline music"; color: root.app-text; font-size: 16px; font-weight: 650; }
-                    if root.download-items.length == 0 : Text { text: "No completed downloads yet. Downloaded provider tracks will appear here."; color: root.app-muted-text; font-size: 13px; wrap: word-wrap; }
+                    if root.download-items.length == 0 : Text { text: "No offline downloads are recorded yet."; color: root.app-muted-text; font-size: 13px; wrap: word-wrap; }
                     for download in root.download-items : Rectangle {
                         height: 66px;
                         background: root.app-surface;
@@ -691,7 +692,7 @@ export component MainWindow inherits Window {
                                 Text { text: download.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
                                 Text { text: download.artist + " · " + download.details; color: root.app-muted-text; font-size: 10px; overflow: elide; }
                             }
-                            Button { text: "Play"; clicked => { root.play-downloaded-track(download.id); } }
+                            Button { text: "Play"; enabled: download.playable; clicked => { root.play-downloaded-track(download.id); } }
                             Button { text: "Remove"; clicked => { root.remove-downloaded-track(download.id); } }
                         }
                     }
