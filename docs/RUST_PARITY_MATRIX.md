@@ -17,7 +17,7 @@ The Rust package must not depend on the legacy Kotlin/Compose application implem
 | Shared UI | 83 Kotlin files; 66 files contain `@Composable` | One Slint UI file | Incomplete |
 | Android TV | 39 Kotlin/Java files; 22 files contain `@Composable` | No TV Rust app crate | Not migrated |
 | Wear OS | 16 Kotlin/Java files; 7 files contain `@Composable` | No Wear OS Rust app crate | Not migrated |
-| Rust tests | — | 61 unit tests across current crates | Partial coverage only |
+| Rust tests | — | 67 unit tests across current crates after the 2026-11-29 playlist work | Partial coverage only |
 
 Counts are source-file indicators, not feature counts. They establish why the current Rust UI is not equivalent to the original app.
 
@@ -34,7 +34,7 @@ Reference roots:
 |---|---|---|
 | Home, editorial shelves, mixes, recent/history, discovery | `sharedUi/.../ui/screens/` | Partial; basic recent list only |
 | Explore, search, paging, source discovery | `sharedUi/.../ui/screens/` and core search/source packages | Partial; local search only |
-| Library, albums, artists, playlists, folders, sorting, pinning | `sharedUi/.../ui/screens/`, `core/.../ui/screens/` | Partial; basic local track list only |
+| Library, albums, artists, playlists, folders, sorting, pinning | `sharedUi/.../ui/screens/`, `core/.../ui/screens/` | Partial; Rust Slint Library exposes local tracks, playlist create/open/rename/confirmed delete, add-to-active-playlist, occurrence-aware removal/reorder; album/artist browsing, folders, sorting, pinning and original shelf layout remain open |
 | Full player, mini-player, landscape player, queue editing | `sharedUi/.../ui/player/` | Partial; basic transport controls and queue listing |
 | Synchronized lyrics, provider selection, offset/speed, share, translation and presentation | `sharedUi/.../ui/player/`, `core/.../data/lyrics/` | Partial; timeline model and basic text view |
 | Detail routes: album, artist, playlist, podcast, release | `core/.../ui/screens/DetailScreen.kt` and related screens | Not migrated |
@@ -107,3 +107,16 @@ An item moves to **implemented** only when all of these are true:
 5. The migration is recorded here with exact Rust source/test paths and evidence. A route enum, label, placeholder or compile success is insufficient.
 
 Do not remove legacy source until the relevant feature group passes this definition of done. Do not start packaging while any applicable row remains partial or not migrated.
+
+## Migration work log
+
+### 2026-11-29 — Local playlist persistence operations
+
+- Implemented `AudifyDatabase::rename_playlist` in `crates/audify-storage/src/lib.rs`. Names are trimmed, empty names are rejected, and missing playlist IDs return `false`.
+- Implemented `AudifyDatabase::move_playlist_track` with a transaction and ordered row rewrite. It moves one zero-based playlist occurrence, preserving duplicate track entries and their independent positions; out-of-range positions return `false` without mutation.
+- Exposed both operations through `AppRuntime` in `crates/audify-runtime/src/lib.rs`.
+- Added runtime and SQLite tests for rename, duplicate occurrences, reordering, invalid names, missing IDs, and out-of-range positions.
+- Added the Slint Library playlist manager and playlist-detail route. The UI now exposes create, rename, confirmed delete, open, add-to-active-playlist, move up/down, and remove actions, all dispatched to `AppRuntime` and SQLite rather than local-only placeholder state.
+- Validation: `cargo fmt --all`, `cargo test --workspace --offline` (67 tests), and `git diff --check` passed on Windows.
+- Added `scripts/check-rust-android.ps1` to configure NDK discovery, Android API 26 C/C++ compilers, and Rust linkers consistently for ARM64, x86_64, and ARMv7 non-packaging checks. The workspace cross-check passes for `aarch64-linux-android` and `x86_64-linux-android`. `armv7-linux-androideabi` needs an additional Skia fallback build because the matching prebuilt Skia archive returns HTTP 404; its initial attempts exposed missing `ANDROID_NDK`/target C compiler variables, which are now configured by the script. No APK/AAB packaging is involved.
+- Remaining parity: the Slint Library screen does not yet expose playlist management; this data-layer work is not counted as UI parity. All other rows above remain open until their concrete Rust implementation and validation evidence are recorded.

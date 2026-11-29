@@ -31,6 +31,7 @@ pub enum AppRoute {
     SmartPlaylists,
     SmartPlaylistCreate,
     SmartPlaylistDetail { playlist_id: String },
+    LocalPlaylist { playlist_id: i64 },
     Podcasts { initial_show: Option<String> },
     LibraryShowAll { shelf_id: String },
     ArtistShelf { browse_id: String, shelf_id: String },

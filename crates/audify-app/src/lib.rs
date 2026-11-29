@@ -262,6 +262,118 @@ fn run_ui(
         }
     });
 
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_create_playlist(move |name| {
+        let result = app.borrow().create_playlist(name.as_str());
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(_) => window.set_playlist_name("".into()),
+                Err(error) => {
+                    window.set_scan_status(format!("Could not create playlist: {error:?}").into())
+                }
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_rename_playlist(move |playlist_id, name| {
+        let result = app
+            .borrow()
+            .rename_playlist(playlist_id as i64, name.as_str());
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window.set_scan_status(format!("Could not rename playlist: {error:?}").into());
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_delete_playlist(move |playlist_id| {
+        let playlist_id = playlist_id as i64;
+        let mut app = app.borrow_mut();
+        let is_open = matches!(
+            app.navigator().visible_route(),
+            Some(AppRoute::LocalPlaylist { playlist_id: open_id }) if *open_id == playlist_id
+        );
+        let result = app.delete_playlist(playlist_id);
+        if is_open && result.as_ref().is_ok_and(|deleted| *deleted) {
+            app.back();
+        }
+        if let Some(window) = weak.upgrade() {
+            if result.as_ref().is_ok_and(|deleted| *deleted)
+                && window.get_active_playlist_id() == playlist_id as i32
+            {
+                window.set_active_playlist_id(-1);
+            }
+            if let Err(error) = result {
+                window.set_scan_status(format!("Could not delete playlist: {error:?}").into());
+            }
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_add_to_playlist(move |playlist_id, track_id| {
+        let result = app
+            .borrow()
+            .add_to_playlist(playlist_id as i64, &TrackId(track_id.to_string()));
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(()) => window.set_scan_status("Added track to playlist.".into()),
+                Err(error) => {
+                    window.set_scan_status(format!("Could not add track: {error:?}").into())
+                }
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_open_playlist(move |playlist_id| {
+        app.borrow_mut().open_route(AppRoute::LocalPlaylist {
+            playlist_id: playlist_id as i64,
+        });
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_remove_playlist_track(move |playlist_id, index| {
+        let result = app
+            .borrow()
+            .remove_playlist_track_at(playlist_id as i64, index as usize);
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window
+                    .set_scan_status(format!("Could not remove playlist track: {error:?}").into());
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_move_playlist_track(move |playlist_id, from, to| {
+        let result =
+            app.borrow()
+                .move_playlist_track(playlist_id as i64, from as usize, to as usize);
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window.set_scan_status(format!("Could not reorder playlist: {error:?}").into());
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
     sync_navigation(&window, &runtime.borrow());
     window.run()
 }
@@ -280,6 +392,35 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
     window.set_current_route(route.into());
     window.set_show_listen_together(runtime.show_listen_together_tab().unwrap_or(false));
     window.set_library_items(track_rows(&state.library, &state.favorites));
+    let playlist_rows = state
+        .playlists
+        .iter()
+        .map(|playlist| PlaylistRow {
+            id: playlist.id as i32,
+            name: SharedString::from(playlist.name.as_str()),
+            track_count: playlist.track_ids.len() as i32,
+        })
+        .collect::<Vec<_>>();
+    window.set_playlist_items(ModelRc::new(VecModel::from(playlist_rows)));
+    let selected_playlist_id = match &state.destination {
+        AppDestination::Route(entry) => match &entry.route {
+            AppRoute::LocalPlaylist { playlist_id } => Some(*playlist_id),
+            _ => None,
+        },
+        _ => None,
+    };
+    window.set_selected_playlist_id(selected_playlist_id.map_or(-1, |id| id as i32));
+    let playlist_tracks = selected_playlist_id
+        .and_then(|id| runtime.database().load_playlist(id).ok().flatten())
+        .map(|playlist| {
+            playlist
+                .track_ids
+                .iter()
+                .filter_map(|id| runtime.database().load_track(id).ok().flatten())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    window.set_playlist_track_items(track_rows(&playlist_tracks, &state.favorites));
     let recent_tracks: Vec<Track> = state
         .history
         .iter()
@@ -400,6 +541,7 @@ fn route_label(route: &AppRoute) -> String {
         AppRoute::SmartPlaylists => "Smart Playlists".into(),
         AppRoute::SmartPlaylistCreate => "Create Smart Playlist".into(),
         AppRoute::SmartPlaylistDetail { .. } => "Smart Playlist".into(),
+        AppRoute::LocalPlaylist { .. } => "Playlist".into(),
         AppRoute::Podcasts { .. } => "Podcasts".into(),
         AppRoute::LibraryShowAll { .. } => "Library".into(),
         AppRoute::ArtistShelf { .. } => "Artist".into(),

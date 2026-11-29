@@ -21,6 +21,12 @@ export struct LyricRow {
     active: bool,
 }
 
+export struct PlaylistRow {
+    id: int,
+    name: string,
+    track-count: int,
+}
+
 component NavigationItem inherits Rectangle {
     in property <string> label;
     in property <string> glyph;
@@ -160,6 +166,13 @@ export component MainWindow inherits Window {
     in-out property <[ProviderRow]> provider-items: [];
     in-out property <[TrackRow]> queue-items: [];
     in-out property <[LyricRow]> lyric-items: [];
+    in-out property <[PlaylistRow]> playlist-items: [];
+    in-out property <[TrackRow]> playlist-track-items: [];
+    in-out property <string> playlist-name: "";
+    in-out property <int> selected-playlist-id: -1;
+    in-out property <int> active-playlist-id: -1;
+    in-out property <bool> show-delete-playlist-confirmation: false;
+    in-out property <int> pending-delete-playlist-id: -1;
     in-out property <string> repeat-mode-label: "Off";
     in-out property <bool> shuffle-enabled: false;
     in-out property <string> search-query: "";
@@ -192,6 +205,13 @@ export component MainWindow inherits Window {
     callback shuffle-clicked();
     callback queue-clicked();
     callback lyrics-clicked();
+    callback create-playlist(string);
+    callback rename-playlist(int, string);
+    callback delete-playlist(int);
+    callback add-to-playlist(int, string);
+    callback open-playlist(int);
+    callback remove-playlist-track(int, int);
+    callback move-playlist-track(int, int, int);
 
     VerticalBox {
         padding: 0px;
@@ -294,6 +314,71 @@ export component MainWindow inherits Window {
                         }
                     }
                     if root.scan-status != "" : Text { text: root.scan-status; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
+                    Text { text: "Playlists"; color: root.app-text; font-size: 17px; font-weight: 650; }
+                    HorizontalBox {
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.playlist-name;
+                            placeholder-text: "New playlist name";
+                        }
+                        Button { text: "Create"; clicked => { root.create-playlist(root.playlist-name); } }
+                    }
+                    if root.playlist-items.length == 0 : Text {
+                        text: "Create a playlist to organize your local music.";
+                        color: root.app-muted-text;
+                        font-size: 12px;
+                    }
+                    for playlist in root.playlist-items : Rectangle {
+                        height: 58px;
+                        background: root.app-surface;
+                        border-radius: 9px;
+                        HorizontalBox {
+                            padding: 6px;
+                            spacing: 5px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: playlist.name; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: playlist.track-count + " tracks"; color: root.app-muted-text; font-size: 10px; }
+                            }
+                            Button { text: "Open"; clicked => { root.active-playlist-id = playlist.id; root.open-playlist(playlist.id); } }
+                            Button { text: "Rename"; clicked => { root.rename-playlist(playlist.id, root.playlist-name); } }
+                            Button {
+                                text: "Delete";
+                                clicked => {
+                                    root.pending-delete-playlist-id = playlist.id;
+                                    root.show-delete-playlist-confirmation = true;
+                                }
+                            }
+                        }
+                    }
+                    if root.show-delete-playlist-confirmation : Rectangle {
+                        height: 112px;
+                        background: root.app-selected-surface;
+                        border-radius: 12px;
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 8px;
+                            Text { text: "Delete this playlist? Its saved track list will be removed."; color: root.app-text; font-size: 13px; wrap: word-wrap; }
+                            HorizontalBox {
+                                alignment: end;
+                                spacing: 8px;
+                                Button {
+                                    text: "Cancel";
+                                    clicked => { root.show-delete-playlist-confirmation = false; root.pending-delete-playlist-id = -1; }
+                                }
+                                Button {
+                                    text: "Delete playlist";
+                                    clicked => {
+                                        root.delete-playlist(root.pending-delete-playlist-id);
+                                        root.show-delete-playlist-confirmation = false;
+                                        root.pending-delete-playlist-id = -1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if root.library-items.length == 0 : Text {
                         text: "Your library is empty. Add music to see it here.";
                         color: root.app-muted-text;
@@ -340,6 +425,10 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 Button { text: "Play"; clicked => { root.track-selected(track.id); } }
+                                if root.active-playlist-id >= 0 : Button {
+                                    text: "Add";
+                                    clicked => { root.add-to-playlist(root.active-playlist-id, track.id); }
+                                }
                                 Rectangle {
                                     width: 40px;
                                     height: 42px;
@@ -551,6 +640,33 @@ export component MainWindow inherits Window {
                         spacing: 3px;
                         Text { text: line.timestamp; color: root.app-muted-text; font-size: 10px; }
                         Text { text: line.text; color: line.active ? root.app-accent : root.app-text; font-size: line.active ? 20px : 16px; font-weight: line.active ? 700 : 500; wrap: word-wrap; }
+                    }
+                }
+                if root.current-route == "Playlist" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: "Playlist tracks"; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.playlist-track-items.length == 0 : Text {
+                        text: "This playlist is empty. Add music from your library.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    for track[index] in root.playlist-track-items : Rectangle {
+                        height: 58px;
+                        background: root.app-surface;
+                        border-radius: 9px;
+                        HorizontalBox {
+                            padding: 6px;
+                            spacing: 5px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: track.title; color: root.app-text; font-size: 12px; font-weight: 600; overflow: elide; }
+                                Text { text: track.artist; color: root.app-muted-text; font-size: 10px; overflow: elide; }
+                            }
+                            if index > 0 : Button { text: "↑"; clicked => { root.move-playlist-track(root.selected-playlist-id, index, index - 1); } }
+                            if index + 1 < root.playlist-track-items.length : Button { text: "↓"; clicked => { root.move-playlist-track(root.selected-playlist-id, index, index + 1); } }
+                            Button { text: "Remove"; clicked => { root.remove-playlist-track(root.selected-playlist-id, index); } }
+                        }
                     }
                 }
             }

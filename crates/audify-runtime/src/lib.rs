@@ -188,6 +188,23 @@ impl AppRuntime {
         Ok(self.database.create_playlist(name)?)
     }
 
+    pub fn rename_playlist(&self, playlist_id: i64, name: &str) -> RuntimeResult<bool> {
+        Ok(self.database.rename_playlist(playlist_id, name)?)
+    }
+
+    pub fn move_playlist_track(
+        &self,
+        playlist_id: i64,
+        from: usize,
+        to: usize,
+    ) -> RuntimeResult<bool> {
+        Ok(self.database.move_playlist_track(playlist_id, from, to)?)
+    }
+
+    pub fn remove_playlist_track_at(&self, playlist_id: i64, index: usize) -> RuntimeResult<bool> {
+        Ok(self.database.remove_playlist_track_at(playlist_id, index)?)
+    }
+
     pub fn add_to_playlist(&self, playlist_id: i64, track_id: &TrackId) -> RuntimeResult<()> {
         self.database.add_to_playlist(playlist_id, track_id)?;
         Ok(())
@@ -485,6 +502,27 @@ mod tests {
     }
 
     #[test]
+    fn local_playlist_route_is_addressable_and_back_returns_to_library() {
+        let mut app = runtime();
+        let playlist_id = app.create_playlist("Library mix").unwrap();
+        app.select_tab(AppTab::Library);
+        app.open_route(AppRoute::LocalPlaylist { playlist_id });
+        assert_eq!(
+            app.view_state().unwrap().destination,
+            AppDestination::Route(app.navigator().routes().last().unwrap().clone())
+        );
+        assert_eq!(
+            app.navigator().visible_route(),
+            Some(&AppRoute::LocalPlaylist { playlist_id })
+        );
+        assert_eq!(app.back(), BackAction::RoutePopped);
+        assert_eq!(
+            app.view_state().unwrap().destination,
+            AppDestination::Tab(AppTab::Library)
+        );
+    }
+
+    #[test]
     fn favorite_and_search_actions_update_persistent_view_state() {
         let app = runtime();
         let id = TrackId("local:one".into());
@@ -665,6 +703,53 @@ mod tests {
         assert_eq!(view.queue[0].occurrence_id, occurrence);
         assert_eq!(view.queue[0].track.title, "Track local:one");
         assert_eq!(view.queue[0].track.artwork_url, None);
+    }
+
+    #[test]
+    fn playlist_rename_and_occurrence_reordering_are_persisted() {
+        let app = runtime();
+        let id = app.create_playlist("Road trip").unwrap();
+        app.add_to_playlist(id, &TrackId("local:one".into()))
+            .unwrap();
+        app.add_to_playlist(id, &TrackId("local:one".into()))
+            .unwrap();
+        app.rename_playlist(id, "  Night drive  ").unwrap();
+        assert!(app.move_playlist_track(id, 1, 0).unwrap());
+        let playlist = app.database().load_playlist(id).unwrap().unwrap();
+        assert_eq!(playlist.name, "Night drive");
+        assert_eq!(playlist.track_ids.len(), 2);
+        assert_eq!(playlist.track_ids[0].0, "local:one");
+        assert_eq!(playlist.track_ids[1].0, "local:one");
+    }
+
+    #[test]
+    fn playlist_reordering_rejects_out_of_range_positions_without_mutation() {
+        let app = runtime();
+        let id = app.create_playlist("Road trip").unwrap();
+        app.add_to_playlist(id, &TrackId("local:one".into()))
+            .unwrap();
+        assert!(!app.move_playlist_track(id, 0, 1).unwrap());
+        assert!(!app.move_playlist_track(id, 1, 0).unwrap());
+        assert_eq!(
+            app.database().load_playlist(id).unwrap().unwrap().track_ids,
+            vec![TrackId("local:one".into())]
+        );
+    }
+
+    #[test]
+    fn playlist_removal_targets_one_duplicate_occurrence() {
+        let app = runtime();
+        let id = app.create_playlist("Duplicates").unwrap();
+        app.add_to_playlist(id, &TrackId("local:one".into()))
+            .unwrap();
+        app.add_to_playlist(id, &TrackId("local:one".into()))
+            .unwrap();
+        assert!(app.remove_playlist_track_at(id, 1).unwrap());
+        assert!(!app.remove_playlist_track_at(id, 1).unwrap());
+        assert_eq!(
+            app.database().load_playlist(id).unwrap().unwrap().track_ids,
+            vec![TrackId("local:one".into())]
+        );
     }
 
     #[test]

@@ -473,6 +473,95 @@ impl AudifyDatabase {
         Ok(self.connection.last_insert_rowid())
     }
 
+    /// Renames a device playlist without changing its identity or track order.
+    pub fn rename_playlist(&self, playlist_id: i64, name: &str) -> StorageResult<bool> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StorageError::InvalidValue("playlist name cannot be empty"));
+        }
+        let updated = self.connection.execute(
+            "UPDATE rust_playlists SET name=?1,updated_at_ms=unixepoch('subsec')*1000 WHERE id=?2",
+            params![name, playlist_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Moves one playlist occurrence to another zero-based position.
+    /// Duplicate tracks are supported: the occurrence at `from` is moved, not
+    /// every row sharing its track id.
+    pub fn move_playlist_track(
+        &self,
+        playlist_id: i64,
+        from: usize,
+        to: usize,
+    ) -> StorageResult<bool> {
+        let tx = self.connection.unchecked_transaction()?;
+        let mut statement = tx.prepare(
+            "SELECT track_id FROM rust_playlist_tracks WHERE playlist_id=?1 ORDER BY position",
+        )?;
+        let mut tracks = statement
+            .query_map([playlist_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        if from >= tracks.len() || to >= tracks.len() {
+            return Ok(false);
+        }
+        if from == to {
+            return Ok(true);
+        }
+        let moved = tracks.remove(from);
+        tracks.insert(to, moved);
+        tx.execute(
+            "DELETE FROM rust_playlist_tracks WHERE playlist_id=?1",
+            [playlist_id],
+        )?;
+        for (position, track_id) in tracks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO rust_playlist_tracks(playlist_id,track_id,position) VALUES(?1,?2,?3)",
+                params![playlist_id, track_id, position as i64],
+            )?;
+        }
+        tx.execute(
+            "UPDATE rust_playlists SET updated_at_ms=unixepoch('subsec')*1000 WHERE id=?1",
+            [playlist_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Removes one zero-based playlist occurrence, including when duplicate
+    /// track IDs are present, and compacts the remaining positions.
+    pub fn remove_playlist_track_at(&self, playlist_id: i64, index: usize) -> StorageResult<bool> {
+        let tx = self.connection.unchecked_transaction()?;
+        let mut statement = tx.prepare(
+            "SELECT track_id FROM rust_playlist_tracks WHERE playlist_id=?1 ORDER BY position",
+        )?;
+        let mut tracks = statement
+            .query_map([playlist_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        if index >= tracks.len() {
+            return Ok(false);
+        }
+        tracks.remove(index);
+        tx.execute(
+            "DELETE FROM rust_playlist_tracks WHERE playlist_id=?1",
+            [playlist_id],
+        )?;
+        for (position, track_id) in tracks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO rust_playlist_tracks(playlist_id,track_id,position) VALUES(?1,?2,?3)",
+                params![playlist_id, track_id, position as i64],
+            )?;
+        }
+        tx.execute(
+            "UPDATE rust_playlists SET updated_at_ms=unixepoch('subsec')*1000 WHERE id=?1",
+            [playlist_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn add_to_playlist(&self, playlist_id: i64, track_id: &TrackId) -> StorageResult<()> {
         let exists: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM tracks WHERE track_id=?1)",
@@ -1135,6 +1224,49 @@ mod tests {
         assert_eq!(db.load_playlist(id).unwrap().unwrap().track_ids.len(), 1);
         assert!(db.delete_playlist(id).unwrap());
         assert!(db.load_playlist(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn playlist_rename_and_move_preserve_duplicate_occurrence_order() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let first = sample_track();
+        let second = Track {
+            id: TrackId("local:track-2".into()),
+            title: "Second track".into(),
+            artist: "Example Artist".into(),
+            album: None,
+            duration_ms: Some(90_000),
+            artwork_url: None,
+        };
+        db.save_track(&first).unwrap();
+        db.save_track(&second).unwrap();
+        let id = db.create_playlist("Road trip").unwrap();
+        db.add_to_playlist(id, &first.id).unwrap();
+        db.add_to_playlist(id, &second.id).unwrap();
+        db.add_to_playlist(id, &first.id).unwrap();
+
+        assert!(db.rename_playlist(id, "  Night drive  ").unwrap());
+        assert!(db.move_playlist_track(id, 2, 0).unwrap());
+        let playlist = db.load_playlist(id).unwrap().unwrap();
+        assert_eq!(playlist.name, "Night drive");
+        assert_eq!(
+            playlist.track_ids,
+            vec![first.id.clone(), first.id, second.id]
+        );
+    }
+
+    #[test]
+    fn playlist_mutations_validate_names_and_positions() {
+        let db = AudifyDatabase::in_memory().unwrap();
+        let id = db.create_playlist("Road trip").unwrap();
+        assert!(matches!(
+            db.rename_playlist(id, "  "),
+            Err(StorageError::InvalidValue("playlist name cannot be empty"))
+        ));
+        assert!(!db.rename_playlist(i64::MAX, "Missing").unwrap());
+        assert!(!db.move_playlist_track(id, 0, 0).unwrap());
+        assert!(!db.move_playlist_track(id, 1, 0).unwrap());
+        assert_eq!(db.load_playlist(id).unwrap().unwrap().name, "Road trip");
     }
 
     #[test]
