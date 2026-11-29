@@ -1,7 +1,9 @@
 use audify_core::{
-    AppDestination, AppRoute, AppTab, SmartPlaylistDefinition, SmartPlaylistSort, Track, TrackId,
+    AppDestination, AppRoute, AppTab, LyricLine, SmartPlaylistDefinition, SmartPlaylistSort, Track,
+    TrackId,
 };
 use audify_playback::RepeatMode;
+use audify_providers::LrcLibProvider;
 use audify_runtime::AppRuntime;
 use audify_storage::AudifyDatabase;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -680,6 +682,39 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_fetch_lyrics(move || {
+        let track = app
+            .borrow()
+            .view_state()
+            .ok()
+            .and_then(|state| state.current_track);
+        let Some(track) = track else {
+            if let Some(window) = weak.upgrade() {
+                window.set_lyrics_status(
+                    "Start or select a track before searching for lyrics.".into(),
+                );
+            }
+            return;
+        };
+        let provider = LrcLibProvider::new();
+        let worker_track = track.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = provider
+                .lyrics_blocking(&worker_track)
+                .map_err(|error| format!("LRCLIB request failed: {error:?}"));
+            let _ = sender.send(result);
+        });
+        if let Some(window) = weak.upgrade() {
+            window.set_lyrics_status(
+                format!("Searching LRCLIB for {} — {}…", track.title, track.artist).into(),
+            );
+        }
+        poll_lyrics_fetch(weak.clone(), receiver, Rc::clone(&app));
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_create_playlist(move |name| {
         let result = app.borrow().create_playlist(name.as_str());
         if let Some(window) = weak.upgrade() {
@@ -1275,6 +1310,40 @@ fn poll_provider_download(
                     window.set_provider_search_status(
                         "Provider download worker stopped unexpectedly.".into(),
                     );
+                }
+            }
+        }
+    });
+}
+
+fn poll_lyrics_fetch(
+    window: slint::Weak<MainWindow>,
+    receiver: Receiver<Result<Vec<LyricLine>, String>>,
+    app: Rc<RefCell<AppRuntime>>,
+) {
+    slint::Timer::single_shot(Duration::from_millis(75), move || {
+        match receiver.try_recv() {
+            Ok(Ok(lines)) => {
+                let count = lines.len();
+                app.borrow_mut().set_lyrics(lines);
+                if let Some(window) = window.upgrade() {
+                    window.set_lyrics_status(if count == 0 {
+                        "LRCLIB has no synchronized lyrics for this recording.".into()
+                    } else {
+                        format!("Loaded {count} synchronized lines from LRCLIB.").into()
+                    });
+                    sync_navigation(&window, &app.borrow());
+                }
+            }
+            Ok(Err(error)) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_lyrics_status(error.into());
+                }
+            }
+            Err(TryRecvError::Empty) => poll_lyrics_fetch(window, receiver, app),
+            Err(TryRecvError::Disconnected) => {
+                if let Some(window) = window.upgrade() {
+                    window.set_lyrics_status("LRCLIB worker stopped unexpectedly.".into());
                 }
             }
         }

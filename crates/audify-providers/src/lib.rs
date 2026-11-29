@@ -1,4 +1,5 @@
 mod jiosaavn;
+mod lrclib;
 mod subsonic;
 mod youtube;
 
@@ -22,6 +23,7 @@ use hyper_util::{
 };
 
 pub use jiosaavn::JioSaavnProvider;
+pub use lrclib::LrcLibProvider;
 pub use subsonic::{SubsonicConfig, SubsonicProvider};
 pub use youtube::YouTubeMusicProvider;
 

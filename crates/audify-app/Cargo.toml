@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 audify-core.workspace = true
 audify-playback.workspace = true
 audify-runtime.workspace = true
+audify-providers.workspace = true
 audify-storage.workspace = true
 slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "renderer-skia", "accessibility", "compat-1-2", "image-default-formats", "std"] }
 jni = "0.21.1"
