@@ -99,6 +99,42 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_open_library_collection(move |collection| {
+        let mut app = app.borrow_mut();
+        match collection.as_str() {
+            "artists" | "albums" => {
+                app.open_route(AppRoute::LibraryShowAll {
+                    shelf_id: collection.to_string(),
+                });
+            }
+            _ => app.select_tab(AppTab::Library),
+        }
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_open_library_entity(move |collection, entity_id| {
+        let mut app = app.borrow_mut();
+        if collection == "Artists" {
+            app.open_route(AppRoute::ArtistShelf {
+                browse_id: entity_id.to_string(),
+                shelf_id: "local-library".into(),
+            });
+        } else if collection == "Albums" {
+            app.open_route(AppRoute::LibraryShowAll {
+                shelf_id: format!("album:{}", entity_id),
+            });
+        }
+        if let Some(window) = weak.upgrade() {
+            sync_navigation(&window, &app);
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_open_smart_playlists(move || {
         app.borrow_mut().open_route(AppRoute::SmartPlaylists);
         if let Some(window) = weak.upgrade() {
@@ -588,6 +624,40 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         AppDestination::Release { .. } => "Release".into(),
     };
     window.set_current_route(route.into());
+    let (browse_entity_name, browse_tracks) = match &state.destination {
+        AppDestination::Route(entry) => match &entry.route {
+            AppRoute::LibraryShowAll { shelf_id } if shelf_id == "artists" => {
+                (String::new(), library_collection_rows(&state.library, true))
+            }
+            AppRoute::LibraryShowAll { shelf_id } if shelf_id == "albums" => (
+                String::new(),
+                library_collection_rows(&state.library, false),
+            ),
+            AppRoute::LibraryShowAll { shelf_id } if shelf_id.starts_with("album:") => {
+                let album = shelf_id.trim_start_matches("album:").to_string();
+                let tracks = state
+                    .library
+                    .iter()
+                    .filter(|track| track.album.as_deref() == Some(album.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (album, track_rows_vec(&tracks, &state.favorites))
+            }
+            AppRoute::ArtistShelf { browse_id, .. } => {
+                let tracks = state
+                    .library
+                    .iter()
+                    .filter(|track| track.artist.eq_ignore_ascii_case(browse_id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (browse_id.clone(), track_rows_vec(&tracks, &state.favorites))
+            }
+            _ => (String::new(), Vec::new()),
+        },
+        _ => (String::new(), Vec::new()),
+    };
+    window.set_browse_entity_name(browse_entity_name.into());
+    window.set_browse_entity_items(ModelRc::new(VecModel::from(browse_tracks)));
     window.set_show_listen_together(runtime.show_listen_together_tab().unwrap_or(false));
     window.set_settings_theme_mode(
         runtime
@@ -782,9 +852,13 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
 }
 
 fn track_rows(tracks: &[Track], favorites: &[Track]) -> ModelRc<TrackRow> {
+    ModelRc::new(VecModel::from(track_rows_vec(tracks, favorites)))
+}
+
+fn track_rows_vec(tracks: &[Track], favorites: &[Track]) -> Vec<TrackRow> {
     let favorite_ids: std::collections::HashSet<&str> =
         favorites.iter().map(|track| track.id.0.as_str()).collect();
-    let rows = tracks
+    tracks
         .iter()
         .map(|track| TrackRow {
             id: SharedString::from(track.id.0.as_str()),
@@ -794,8 +868,38 @@ fn track_rows(tracks: &[Track], favorites: &[Track]) -> ModelRc<TrackRow> {
             duration: SharedString::from(format_duration(track.duration_ms)),
             favorite: favorite_ids.contains(track.id.0.as_str()),
         })
-        .collect::<Vec<_>>();
-    ModelRc::new(VecModel::from(rows))
+        .collect::<Vec<_>>()
+}
+
+fn library_collection_rows(tracks: &[Track], artists: bool) -> Vec<TrackRow> {
+    let mut grouped = std::collections::BTreeMap::<String, Vec<&Track>>::new();
+    for track in tracks {
+        let key = if artists {
+            track.artist.trim()
+        } else {
+            track.album.as_deref().unwrap_or_default().trim()
+        };
+        if !key.is_empty() {
+            grouped.entry(key.to_string()).or_default().push(track);
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(name, members)| TrackRow {
+            id: SharedString::from(name.as_str()),
+            title: SharedString::from(name.as_str()),
+            artist: SharedString::from(if artists {
+                "Artist"
+            } else {
+                members
+                    .first()
+                    .map_or("Unknown artist", |track| track.artist.as_str())
+            }),
+            album: SharedString::default(),
+            duration: SharedString::from(format!("{} tracks", members.len())),
+            favorite: false,
+        })
+        .collect()
 }
 
 fn format_duration(duration_ms: Option<u64>) -> String {
@@ -853,6 +957,9 @@ fn route_label(route: &AppRoute) -> String {
         AppRoute::SmartPlaylistDetail { .. } => "Smart Playlist".into(),
         AppRoute::LocalPlaylist { .. } => "Playlist".into(),
         AppRoute::Podcasts { .. } => "Podcasts".into(),
+        AppRoute::LibraryShowAll { shelf_id } if shelf_id == "artists" => "Artists".into(),
+        AppRoute::LibraryShowAll { shelf_id } if shelf_id == "albums" => "Albums".into(),
+        AppRoute::LibraryShowAll { shelf_id } if shelf_id.starts_with("album:") => "Album".into(),
         AppRoute::LibraryShowAll { .. } => "Library".into(),
         AppRoute::ArtistShelf { .. } => "Artist".into(),
         AppRoute::Moods => "Moods".into(),
@@ -889,4 +996,39 @@ fn android_main(app: slint::android::AndroidApp) {
 #[cfg(not(target_os = "android"))]
 pub fn main() -> Result<(), slint::PlatformError> {
     run_ui(None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str, title: &str, artist: &str, album: &str) -> Track {
+        Track {
+            id: TrackId(id.into()),
+            title: title.into(),
+            artist: artist.into(),
+            album: Some(album.into()),
+            duration_ms: Some(180_000),
+            artwork_url: None,
+        }
+    }
+
+    #[test]
+    fn local_artist_and_album_collections_group_tracks_and_count_members() {
+        let library = vec![
+            track("one", "First", "Artist A", "Album X"),
+            track("two", "Second", "Artist A", "Album X"),
+            track("three", "Third", "Artist B", "Album Y"),
+        ];
+        let artists = library_collection_rows(&library, true);
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].title.as_str(), "Artist A");
+        assert_eq!(artists[0].duration.as_str(), "2 tracks");
+
+        let albums = library_collection_rows(&library, false);
+        assert_eq!(albums.len(), 2);
+        assert_eq!(albums[0].title.as_str(), "Album X");
+        assert_eq!(albums[0].artist.as_str(), "Artist A");
+        assert_eq!(albums[0].duration.as_str(), "2 tracks");
+    }
 }

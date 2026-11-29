@@ -172,6 +172,8 @@ export component MainWindow inherits Window {
 
     in-out property <string> selected-tab: "Home";
     in-out property <string> current-route: "";
+    in-out property <string> browse-entity-name: "";
+    in-out property <[TrackRow]> browse-entity-items: [];
     in-out property <string> settings-theme-mode: "system";
     in-out property <bool> settings-wifi-only-downloads: false;
     in-out property <bool> settings-auto-download-liked: false;
@@ -262,6 +264,8 @@ export component MainWindow inherits Window {
     callback save-smart-playlist(string, string, bool, string, string, bool, string, string, string, int, string);
     callback open-settings-category(string);
     callback setting-changed(string, string);
+    callback open-library-collection(string);
+    callback open-library-entity(string, string);
 
     VerticalBox {
         padding: 0px;
@@ -362,6 +366,12 @@ export component MainWindow inherits Window {
                             text: "Scan device";
                             clicked => { root.scan-library-clicked(); }
                         }
+                    }
+                    HorizontalBox {
+                        spacing: 8px;
+                        Button { text: "All tracks"; clicked => { root.open-library-collection("tracks"); } }
+                        Button { text: "Artists"; clicked => { root.open-library-collection("artists"); } }
+                        Button { text: "Albums"; clicked => { root.open-library-collection("albums"); } }
                     }
                     if root.scan-status != "" : Text { text: root.scan-status; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
                     Text { text: "Playlists"; color: root.app-text; font-size: 17px; font-weight: 650; }
@@ -559,6 +569,53 @@ export component MainWindow inherits Window {
                         TouchArea { width: parent.width; height: parent.height; clicked => { root.open-settings-category(category); } }
                     }
                     Text { text: "Additional settings categories are being migrated; they are intentionally not shown as working controls yet."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
+                }
+                if root.current-route == "Artists" || root.current-route == "Albums" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: root.current-route; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    if root.browse-entity-items.length == 0 : Text {
+                        text: root.current-route == "Artists" ? "No artists found in your local library." : "No albums found in your local library.";
+                        color: root.app-muted-text;
+                        font-size: 13px;
+                    }
+                    for entity in root.browse-entity-items : Rectangle {
+                        height: 58px;
+                        background: root.app-surface;
+                        border-radius: 9px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: entity.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: entity.artist + " · " + entity.duration; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            }
+                            Button { text: "Open"; clicked => { root.open-library-entity(root.current-route, entity.id); } }
+                        }
+                    }
+                }
+                if root.current-route == "Artist" || root.current-route == "Album" : VerticalBox {
+                    spacing: 8px;
+                    Text { text: root.browse-entity-name; color: root.app-text; font-size: 20px; font-weight: 700; }
+                    Text { text: root.current-route == "Artist" ? "Artist tracks" : "Album tracks"; color: root.app-muted-text; font-size: 12px; }
+                    if root.browse-entity-items.length == 0 : Text { text: root.current-route == "Artist" ? "No local tracks are available for this artist." : "No local tracks are available for this album."; color: root.app-muted-text; font-size: 13px; }
+                    for track in root.browse-entity-items : Rectangle {
+                        height: 58px;
+                        background: root.app-surface;
+                        border-radius: 9px;
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 10px;
+                            VerticalBox {
+                                vertical-stretch: 1;
+                                alignment: center;
+                                Text { text: track.title; color: root.app-text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: track.artist; color: root.app-muted-text; font-size: 11px; overflow: elide; }
+                            }
+                            Button { text: "Play"; clicked => { root.track-selected(track.id); } }
+                        }
+                    }
                 }
                 if root.current-route == "Appearance" : VerticalBox {
                     spacing: 12px;
