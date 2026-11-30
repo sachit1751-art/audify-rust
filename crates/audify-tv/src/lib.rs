@@ -105,6 +105,17 @@ fn format_tv_bytes(bytes: u64) -> String {
     }
 }
 
+fn format_tv_time(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    let minutes = seconds / 60;
+    let seconds = seconds % 60;
+    if minutes >= 60 {
+        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds)
+    } else {
+        format!("{}:{:02}", minutes, seconds)
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -181,6 +192,21 @@ fn sync_tv(window: &TvWindow, app: &AppRuntime) {
             |track| track.artist.clone().into(),
         ));
         window.set_playing(state.is_playing);
+        window.set_playback_position_ms(state.position_ms as f32);
+        let duration_ms = state
+            .current_track
+            .as_ref()
+            .and_then(|track| track.duration_ms)
+            .unwrap_or_default();
+        window.set_playback_duration_ms(duration_ms as f32);
+        window.set_playback_time_label(
+            format!(
+                "{} / {}",
+                format_tv_time(state.position_ms),
+                format_tv_time(duration_ms)
+            )
+            .into(),
+        );
         let queue = state
             .queue
             .iter()
@@ -600,6 +626,19 @@ fn run_tv(
         }
     });
 
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
+    window.on_seek_to(move |position_ms| {
+        let mut app = app.borrow_mut();
+        let result = app.seek_to_ms(position_ms.max(0.0).round() as u64);
+        if let Some(window) = weak.upgrade() {
+            if let Err(error) = result {
+                window.set_status(format!("Seek failed: {error:?}").into());
+            }
+            sync_tv(&window, &app);
+        }
+    });
+
     window.run()
 }
 
@@ -711,15 +750,14 @@ fn poll_provider_stream(
 }
 
 fn schedule_tv_playback_clock(window: slint::Weak<TvWindow>, app: Rc<RefCell<AppRuntime>>) {
-    slint::Timer::single_shot(Duration::from_millis(100), move || {
-        let changed = match app.borrow_mut().tick_playback() {
-            Ok(changed) => changed,
+    slint::Timer::single_shot(Duration::from_millis(250), move || {
+        match app.borrow_mut().tick_playback() {
+            Ok(_) => {}
             Err(error) => {
                 eprintln!("Audify TV: playback clock failed: {error:?}");
-                false
             }
-        };
-        if changed && let Some(window) = window.upgrade() {
+        }
+        if let Some(window) = window.upgrade() {
             sync_tv(&window, &app.borrow());
         }
         schedule_tv_playback_clock(window, app);
@@ -760,6 +798,13 @@ pub fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::*;
     use audify_core::TrackId;
+
+    #[test]
+    fn tv_time_format_keeps_hours_and_zero_padded_seconds() {
+        assert_eq!(format_tv_time(0), "0:00");
+        assert_eq!(format_tv_time(65_000), "1:05");
+        assert_eq!(format_tv_time(3_661_000), "1:01:01");
+    }
 
     #[test]
     fn tv_track_row_preserves_provider_identity_and_display_metadata() {

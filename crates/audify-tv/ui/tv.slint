@@ -1,4 +1,4 @@
-import { Button, HorizontalBox, LineEdit, ScrollView, VerticalBox } from "std-widgets.slint";
+import { Button, HorizontalBox, LineEdit, ScrollView, Slider, VerticalBox } from "std-widgets.slint";
 
 export struct TvTrackRow {
     id: string,
@@ -59,6 +59,9 @@ export component TvWindow inherits Window {
     in-out property <string> current-artist: "Choose music from your library or search";
     in-out property <bool> playing: false;
     in-out property <float> output-volume: 1.0;
+    in-out property <float> playback-position-ms: 0;
+    in-out property <float> playback-duration-ms: 0;
+    in-out property <string> playback-time-label: "0:00 / 0:00";
 
     callback section-selected(string);
     callback scan-library();
@@ -76,6 +79,7 @@ export component TvWindow inherits Window {
     callback toggle-play();
     callback previous-clicked();
     callback next-clicked();
+    callback seek-to(float);
 
     VerticalBox {
         spacing: 0px;
@@ -387,6 +391,15 @@ export component TvWindow inherits Window {
                     spacing: 4px;
                     Text { text: root.current-title; color: #f4f6f9; font-size: 19px; font-weight: 600; overflow: elide; }
                     Text { text: root.current-artist; color: #8e9aaa; font-size: 14px; overflow: elide; }
+                    Slider {
+                        enabled: root.playback-duration-ms > 0;
+                        minimum: 0;
+                        maximum: max(root.playback-duration-ms, 1);
+                        value <=> root.playback-position-ms;
+                        height: 24px;
+                        released(value) => { root.seek-to(value); }
+                    }
+                    Text { text: root.playback-time-label; color: #8e9aaa; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "|◀"; clicked => { root.previous-clicked(); } }
