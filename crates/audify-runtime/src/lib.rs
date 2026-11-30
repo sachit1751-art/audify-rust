@@ -9,7 +9,7 @@ use audify_core::{
     AppDestination, AppNavigator, AppRoute, AppTab, BackAction, LyricLine, LyricsTimeline,
     MAX_SKIP_SEGMENTS_PER_TRACK, MusicProvider, ProviderError, QueueEntry, SkipSegment,
     SmartPlaylistCandidate, SmartPlaylistDefinition, SmartPlaylistEngine, SmartPlaylistListening,
-    StreamVariant, Track, TrackId, normalize_skip_segments,
+    StreamVariant, Track, TrackId, normalize_skip_segments, rank_stream_variants,
 };
 use audify_playback::{PlaybackSession, RepeatMode};
 use audify_providers::{ProviderInfo, ProviderManager, YouTubeAuth, YouTubeMusicProvider};
@@ -200,26 +200,26 @@ impl AppRuntime {
     /// persisted playback snapshot contains the stable track ID, never a URL.
     pub async fn play_provider_track(&mut self, track: &Track) -> RuntimeResult<u64> {
         let now = now_ms();
-        let variant = self
-            .resolve_stream(track)
-            .await?
-            .into_iter()
-            .filter(|variant| {
-                variant
-                    .expires_at_epoch_ms
-                    .is_none_or(|expires_at| expires_at > now.saturating_add(30_000))
-            })
-            .max_by_key(|variant| variant.bitrate.unwrap_or(0))
-            .ok_or(ProviderError::Unavailable)?;
-        if !variant.url.starts_with("https://") {
-            return Err(ProviderError::Unsupported.into());
+        let variants = rank_stream_variants(self.resolve_stream(track).await?, now);
+        if variants.is_empty() {
+            return Err(ProviderError::Unavailable.into());
         }
-        let mime_type = variant.mime_type.as_deref().unwrap_or("audio/mp4");
-        let prepared = audify_playback::AudioEngine::prepare_url(
-            &variant.url,
-            format!("stream.{}", stream_extension(mime_type)),
-        )?;
-        self.play_provider_stream(track, variant, prepared)
+        let mut failures = Vec::new();
+        for variant in variants {
+            let mime_type = variant.mime_type.as_deref().unwrap_or("audio/mp4");
+            match audify_playback::AudioEngine::prepare_url(
+                &variant.url,
+                format!("stream.{}", stream_extension(mime_type)),
+            ) {
+                Ok(prepared) => return self.play_provider_stream(track, variant, prepared),
+                Err(error) => failures.push(error.to_string()),
+            }
+        }
+        Err(ProviderError::Network(format!(
+            "all provider renditions failed audio preparation: {}",
+            failures.join("; ")
+        ))
+        .into())
     }
 
     pub fn play_provider_stream(

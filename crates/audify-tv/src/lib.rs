@@ -1,4 +1,4 @@
-use audify_core::{StreamVariant, Track, TrackId};
+use audify_core::{StreamVariant, Track, TrackId, rank_stream_variants};
 use audify_playback::{AudioEngine, PreparedAudio};
 use audify_runtime::AppRuntime;
 use audify_storage::{AudifyDatabase, Playlist};
@@ -465,25 +465,23 @@ fn run_tv(
                 .resolve_stream_blocking(&worker_track)
                 .map_err(|error| format!("Stream resolution failed: {error:?}"))
                 .and_then(|variants| {
-                    variants
-                        .into_iter()
-                        .filter(|variant| {
-                            variant
-                                .expires_at_epoch_ms
-                                .is_none_or(|expiry| expiry > now_ms().saturating_add(30_000))
-                        })
-                        .max_by_key(|variant| variant.bitrate.unwrap_or(0))
-                        .ok_or_else(|| "No unexpired provider stream was returned.".to_owned())
-                })
-                .and_then(|variant| {
-                    if !variant.url.starts_with("https://") {
-                        return Err("Provider returned a non-HTTPS stream URL.".into());
+                    let candidates = rank_stream_variants(variants, now_ms());
+                    if candidates.is_empty() {
+                        return Err("No safe, unexpired provider stream was returned.".to_owned());
                     }
-                    let mime = variant.mime_type.as_deref().unwrap_or("audio/mp4");
-                    let hint = format!("stream.{}", stream_extension(mime));
-                    let prepared = AudioEngine::prepare_url(&variant.url, hint)
-                        .map_err(|error| format!("Remote audio preparation failed: {error:?}"))?;
-                    Ok((worker_track, variant, prepared))
+                    let mut failures = Vec::new();
+                    for variant in candidates {
+                        let mime = variant.mime_type.as_deref().unwrap_or("audio/mp4");
+                        let hint = format!("stream.{}", stream_extension(mime));
+                        match AudioEngine::prepare_url(&variant.url, hint) {
+                            Ok(prepared) => return Ok((worker_track, variant, prepared)),
+                            Err(error) => failures.push(format!("{}: {error:?}", variant.url)),
+                        }
+                    }
+                    Err(format!(
+                        "All stream renditions failed preparation: {}",
+                        failures.join("; ")
+                    ))
                 });
             let _ = sender.send(result);
         });

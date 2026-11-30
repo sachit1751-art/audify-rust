@@ -2,7 +2,9 @@ mod navigation;
 pub use navigation::{AppDestination, AppNavigator, AppRoute, AppTab, BackAction, RouteEntry};
 mod library;
 mod lyrics;
-pub use library::{MusicLibrary, MusicProvider, ProviderError, StreamVariant};
+pub use library::{
+    MusicLibrary, MusicProvider, ProviderError, StreamVariant, rank_stream_variants,
+};
 pub use lyrics::{LyricLine, LyricWord, LyricsTimeline};
 mod queue;
 pub use queue::PlaybackQueue;

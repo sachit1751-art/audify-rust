@@ -55,6 +55,23 @@ pub struct StreamVariant {
     pub expires_at_epoch_ms: Option<u64>,
 }
 
+/// Returns only safe, sufficiently fresh HTTPS candidates, ordered from highest
+/// bitrate to lowest so callers can fall back when a CDN rendition is unusable.
+pub fn rank_stream_variants(variants: Vec<StreamVariant>, now_epoch_ms: u64) -> Vec<StreamVariant> {
+    let minimum_expiry = now_epoch_ms.saturating_add(30_000);
+    let mut candidates = variants
+        .into_iter()
+        .filter(|variant| {
+            variant.url.starts_with("https://")
+                && variant
+                    .expires_at_epoch_ms
+                    .is_none_or(|expiry| expiry > minimum_expiry)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|variant| std::cmp::Reverse(variant.bitrate.unwrap_or(0)));
+    candidates
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderError {
     Unavailable,
@@ -84,6 +101,34 @@ pub trait MusicProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_candidates_are_secure_fresh_and_ranked_by_bitrate() {
+        let variant = |url: &str, bitrate, expires_at_epoch_ms| StreamVariant {
+            url: url.into(),
+            mime_type: Some("audio/mp4".into()),
+            bitrate,
+            expires_at_epoch_ms,
+        };
+        let candidates = rank_stream_variants(
+            vec![
+                variant("https://cdn/low", Some(96_000), None),
+                variant("http://cdn/insecure", Some(999_000), None),
+                variant("https://cdn/expired", Some(320_000), Some(129_999)),
+                variant("https://cdn/high", Some(320_000), Some(160_001)),
+                variant("https://cdn/medium", Some(192_000), None),
+            ],
+            100_000,
+        );
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|item| item.url.as_str())
+                .collect::<Vec<_>>(),
+            ["https://cdn/high", "https://cdn/medium", "https://cdn/low"]
+        );
+    }
 
     fn track(id: &str, title: &str, artist: &str, album: Option<&str>) -> Track {
         Track {
