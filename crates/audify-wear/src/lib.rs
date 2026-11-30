@@ -9,7 +9,7 @@ use protocol::WearSnapshot;
 use protocol::{
     CMD_LIKE, CMD_NEXT, CMD_OUTPUTS, CMD_PODCAST_PLAY, CMD_PODCASTS, CMD_PREVIOUS, CMD_QUEUE,
     CMD_REPEAT, CMD_SEEK, CMD_SELECT_OUTPUT, CMD_SHUFFLE, CMD_SKIP_TO, CMD_SKIP_TO_ENTRY, CMD_SYNC,
-    CMD_TOGGLE, LinkState, PodcastPlayRequest,
+    CMD_TOGGLE, CMD_VOLUME, LinkState, PodcastPlayRequest,
 };
 use slint::ComponentHandle;
 #[cfg(target_os = "android")]
@@ -72,6 +72,14 @@ fn sync_snapshot(window: &WearWindow, snapshot: &WearSnapshot, selected_feed: Op
         window.set_liked(now.liked);
         window.set_shuffle(now.shuffle);
         window.set_repeat_mode(now.repeat_mode);
+        window.set_volume_label(
+            now.volume
+                .map_or_else(
+                    || "Volume unavailable".to_owned(),
+                    |(current, maximum)| format!("Phone volume {current}/{maximum}"),
+                )
+                .into(),
+        );
     } else if snapshot.heard {
         window.set_track_title("Nothing playing".into());
         window.set_artist("Start playback on your phone".into());
@@ -79,6 +87,7 @@ fn sync_snapshot(window: &WearWindow, snapshot: &WearSnapshot, selected_feed: Op
         window.set_progress(0.0);
         window.set_can_like(false);
         window.set_liked(false);
+        window.set_volume_label("Volume unavailable".into());
     }
     let queue = snapshot
         .queue
@@ -175,6 +184,19 @@ fn run_wear(
         let link_for_command = link.clone();
         window.on_previous_clicked(move || {
             send_command(weak.clone(), link_for_command.clone(), CMD_PREVIOUS, "")
+        });
+
+        let weak = window.as_weak();
+        let link_for_command = link.clone();
+        window.on_volume_step(move |steps| {
+            if steps != 0 {
+                send_command(
+                    weak.clone(),
+                    link_for_command.clone(),
+                    CMD_VOLUME,
+                    &steps.to_string(),
+                );
+            }
         });
 
         let weak = window.as_weak();

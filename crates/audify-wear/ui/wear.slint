@@ -50,6 +50,7 @@ export component WearWindow inherits Window {
     in-out property <bool> liked: false;
     in-out property <bool> shuffle: false;
     in-out property <int> repeat-mode: 0;
+    in-out property <string> volume-label: "Volume unavailable";
     in-out property <[WearQueueItem]> queue-items: [];
     in-out property <[WearOutputItem]> outputs-items: [];
     in-out property <[WearPodcastShowItem]> podcast-shows: [];
@@ -62,6 +63,7 @@ export component WearWindow inherits Window {
     callback previous-clicked();
     callback seek-backward();
     callback seek-forward();
+    callback volume-step(int);
     callback like-clicked();
     callback shuffle-clicked();
     callback repeat-clicked();
@@ -155,6 +157,12 @@ export component WearWindow inherits Window {
             Button { text: root.repeat-mode == 1 ? "Repeat · One" : (root.repeat-mode == 2 ? "Repeat · All" : "Repeat · Off"); clicked => { root.repeat-clicked(); } }
             Button { text: "Audio output"; clicked => { root.open-outputs(); } }
             Button { text: "Podcasts"; clicked => { root.open-podcasts(); } }
+            Text { text: root.volume-label; color: #9ca5b3; font-size: 11px; horizontal-alignment: center; }
+            HorizontalBox {
+                spacing: 12px;
+                Button { text: "Volume −"; clicked => { root.volume-step(-1); } }
+                Button { text: "Volume +"; clicked => { root.volume-step(1); } }
+            }
             Button { text: "Refresh from phone"; clicked => { root.refresh(); } }
             Text { text: root.status; color: #a6c5ff; font-size: 10px; horizontal-alignment: center; wrap: word-wrap; }
         }
