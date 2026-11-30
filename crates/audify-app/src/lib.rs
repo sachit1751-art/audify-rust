@@ -1854,6 +1854,9 @@ fn poll_media_commands(
                 }
                 MediaCommand::Next => changed |= app.play_next().is_ok(),
                 MediaCommand::Previous => changed |= app.play_previous().is_ok(),
+                MediaCommand::SeekTo(position_ms) => {
+                    changed |= app.seek_to_ms(position_ms).is_ok();
+                }
                 MediaCommand::FocusLoss => {
                     if let Some(volume) = ducked_volume.take() {
                         app.set_playback_volume(volume);

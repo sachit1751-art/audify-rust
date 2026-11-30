@@ -17,6 +17,7 @@ pub enum MediaCommand {
     Pause,
     Next,
     Previous,
+    SeekTo(u64),
     FocusLoss,
     FocusLossTransient,
     FocusDuck,
@@ -168,7 +169,7 @@ pub extern "system" fn Java_com_music_audify_platform_RustPlaybackService_onNati
     mut env: JNIEnv,
     _class: JClass,
     command: JString,
-    _argument: jlong,
+    argument: jlong,
 ) {
     let command = match env.get_string(&command) {
         Ok(command) => command.to_string_lossy().into_owned(),
@@ -179,6 +180,7 @@ pub extern "system" fn Java_com_music_audify_platform_RustPlaybackService_onNati
         "pause" => MediaCommand::Pause,
         "next" => MediaCommand::Next,
         "previous" => MediaCommand::Previous,
+        "seek" => MediaCommand::SeekTo(argument.max(0) as u64),
         "focus_loss" => MediaCommand::FocusLoss,
         "focus_loss_transient" => MediaCommand::FocusLossTransient,
         "focus_duck" => MediaCommand::FocusDuck,

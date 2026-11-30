@@ -100,6 +100,7 @@ public final class RustPlaybackService extends Service {
             @Override public void onPause() { transientFocusLoss = false; dispatch("pause", 0); abandonAudioFocus(); }
             @Override public void onSkipToNext() { dispatch("next", 0); }
             @Override public void onSkipToPrevious() { dispatch("previous", 0); }
+            @Override public void onSeekTo(long positionMs) { dispatch("seek", positionMs); }
             @Override public void onStop() { transientFocusLoss = false; dispatch("pause", 0); abandonAudioFocus(); }
         });
         mediaSession.setActive(true);
@@ -208,7 +209,8 @@ public final class RustPlaybackService extends Service {
         mediaSession.setMetadata(metadata);
         long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
                 | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
-                | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_STOP;
+                | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO
+                | PlaybackState.ACTION_STOP;
         PlaybackState state = new PlaybackState.Builder()
                 .setActions(actions)
                 .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
