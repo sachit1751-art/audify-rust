@@ -209,6 +209,7 @@ fn run_tv(
     ));
     let provider_tracks = Rc::new(RefCell::new(Vec::<Track>::new()));
     sync_tv(&window, &runtime.borrow());
+    schedule_tv_playback_clock(window.as_weak(), Rc::clone(&runtime));
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
@@ -706,6 +707,16 @@ fn poll_provider_stream(
                 }
             }
         }
+    });
+}
+
+fn schedule_tv_playback_clock(window: slint::Weak<TvWindow>, app: Rc<RefCell<AppRuntime>>) {
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        let changed = app.borrow_mut().tick_playback().unwrap_or(false);
+        if changed && let Some(window) = window.upgrade() {
+            sync_tv(&window, &app.borrow());
+        }
+        schedule_tv_playback_clock(window, app);
     });
 }
 
