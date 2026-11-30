@@ -923,6 +923,13 @@ impl AppRuntime {
     /// Called by the UI's playback clock. Automatically jumps over the active
     /// half-open range once, while preserving pause/play state in the decoder.
     pub fn tick_playback(&mut self) -> RuntimeResult<bool> {
+        // The decoder and output callback run independently of the UI thread.
+        // Once the output ring drains, advance the queue here instead of
+        // leaving the player in an ended state indefinitely.
+        if self.playback.state() == audify_playback::EngineState::Ended {
+            let _ = self.handle_track_ended()?;
+            return Ok(true);
+        }
         if !self.playback.is_playing() {
             return Ok(false);
         }

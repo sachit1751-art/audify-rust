@@ -1755,18 +1755,20 @@ fn run_ui(
 
 fn schedule_playback_clock(weak_window: slint::Weak<MainWindow>, app: Rc<RefCell<AppRuntime>>) {
     slint::Timer::single_shot(Duration::from_millis(100), move || {
-        let (changed, clock) = {
+        let (changed, clock, ended) = {
             let mut app = app.borrow_mut();
+            let ended = app.playback().state() == audify_playback::EngineState::Ended;
             let changed = app.tick_playback().unwrap_or(false);
             let playback = app.playback();
             let clock = playback.current_track().cloned().map(|track| {
                 let position_ms = playback.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                (track, position_ms, playback.is_playing())
+                (track, position_ms, playback.is_playing(), ended)
             });
-            (changed, clock)
+            (changed, clock, ended)
         };
         if let Some(window) = weak_window.upgrade() {
-            if let Some((track, position_ms, playing)) = clock {
+            let has_clock = clock.is_some();
+            if let Some((track, position_ms, playing, ended)) = clock {
                 window.set_track_title(track.title.into());
                 window.set_artist_name(track.artist.into());
                 window.set_playing(playing);
@@ -1778,9 +1780,26 @@ fn schedule_playback_clock(weak_window: slint::Weak<MainWindow>, app: Rc<RefCell
                 } else {
                     (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
                 });
+                if ended {
+                    window.set_scan_status(if playing {
+                        "Playing next track.".into()
+                    } else {
+                        "Playback finished.".into()
+                    });
+                }
             }
             if changed {
-                window.set_scan_status("Skipped configured section.".into());
+                if ended {
+                    if !has_clock {
+                        window.set_playing(false);
+                        window.set_scan_status("Playback finished.".into());
+                    }
+                } else {
+                    window.set_scan_status("Skipped configured section.".into());
+                }
+                if !has_clock {
+                    window.set_playing(false);
+                }
                 sync_navigation(&window, &app.borrow());
             }
         }

@@ -5,8 +5,7 @@ use std::{
     time::Duration,
 };
 
-use audify_audio::EngineState;
-pub use audify_audio::{AudioEngine, AudioError, PreparedAudio};
+pub use audify_audio::{AudioEngine, AudioError, EngineState, PreparedAudio};
 use audify_core::{PlaybackQueue, Track};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -274,17 +273,49 @@ impl PlaybackSession {
         if self.state() != EngineState::Ended {
             return Ok(None);
         }
-        if self.repeat_mode == RepeatMode::One {
-            let current = self.queue.current().map(|entry| entry.occurrence_id);
-            if let Some(current) = current {
-                self.play_occurrence(current)?;
-                return Ok(Some(current));
+        // Try the preferred next occurrence, but do not strand playback if
+        // its source has disappeared or an expiring provider URL is stale.
+        // Continue through the remaining queue in order and stop cleanly if
+        // none of the queued sources can be opened.
+        for occurrence in self.ended_queue_candidates() {
+            if self.play_occurrence(occurrence).is_ok() {
+                return Ok(Some(occurrence));
             }
         }
-        if let Some(next) = self.play_next()? {
-            return Ok(Some(next));
-        }
+        self.stop();
         Ok(None)
+    }
+
+    fn ended_queue_candidates(&self) -> Vec<u64> {
+        let entries = self.queue.entries();
+        let Some(current_index) = self.queue.current().and_then(|current| {
+            entries
+                .iter()
+                .position(|entry| entry.occurrence_id == current.occurrence_id)
+        }) else {
+            return entries
+                .first()
+                .map(|entry| vec![entry.occurrence_id])
+                .unwrap_or_default();
+        };
+
+        let mut candidates = Vec::with_capacity(entries.len());
+        if self.repeat_mode == RepeatMode::One {
+            candidates.push(entries[current_index].occurrence_id);
+        }
+        candidates.extend(
+            entries[current_index + 1..]
+                .iter()
+                .map(|entry| entry.occurrence_id),
+        );
+        if self.repeat_mode == RepeatMode::All {
+            candidates.extend(
+                entries[..=current_index]
+                    .iter()
+                    .map(|entry| entry.occurrence_id),
+            );
+        }
+        candidates
     }
 
     pub fn pause(&self) {
@@ -526,5 +557,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first, inserted, second, third]
         );
+    }
+
+    #[test]
+    fn ended_queue_candidates_follow_repeat_and_fallback_order() {
+        let mut session = PlaybackSession::default();
+        let first = session.enqueue_local(track("local:a", "A"), "a.wav");
+        let second = session.enqueue_local(track("local:b", "B"), "b.wav");
+        let third = session.enqueue_local(track("local:c", "C"), "c.wav");
+        assert!(session.queue.select(second));
+
+        assert_eq!(session.ended_queue_candidates(), vec![third]);
+        session.set_repeat_mode(RepeatMode::All);
+        assert_eq!(session.ended_queue_candidates(), vec![third, first, second]);
+        session.set_repeat_mode(RepeatMode::One);
+        assert_eq!(session.ended_queue_candidates(), vec![second, third]);
+    }
+
+    #[test]
+    fn ended_queue_candidates_start_at_front_when_no_occurrence_is_selected() {
+        let mut session = PlaybackSession::default();
+        let first = session.enqueue_local(track("local:a", "A"), "a.wav");
+        session.enqueue_local(track("local:b", "B"), "b.wav");
+        assert_eq!(session.ended_queue_candidates(), vec![first]);
+        session.set_repeat_mode(RepeatMode::All);
+        assert_eq!(session.ended_queue_candidates(), vec![first]);
     }
 }
