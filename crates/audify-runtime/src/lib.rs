@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs::File,
     path::Path,
     sync::Arc,
@@ -46,6 +47,14 @@ impl From<ProviderError> for RuntimeError {
 }
 
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadEvictionSummary {
+    pub budget_bytes: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub removed_tracks: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppViewState {
@@ -560,6 +569,80 @@ impl AppRuntime {
             }
         }
         Ok(self.database.remove_download(track_id)?)
+    }
+
+    /// Evicts the least-recently-played completed/interrupted cache entries
+    /// until the offline cache is within budget. Every queue occurrence is
+    /// protected so an active or upcoming local source is never unlinked.
+    pub fn evict_downloads_to_budget(
+        &self,
+        budget_bytes: u64,
+    ) -> RuntimeResult<DownloadEvictionSummary> {
+        self.reconcile_downloads()?;
+        let downloads = self.database.list_downloads()?;
+        let protected = self
+            .playback
+            .queue()
+            .entries()
+            .iter()
+            .map(|entry| entry.track.id.clone())
+            .collect::<HashSet<_>>();
+        let history = self.database.load_history(usize::MAX)?;
+        let last_played = history
+            .into_iter()
+            .map(|(_, record)| (record.track_id, record.last_played_at_ms))
+            .collect::<HashMap<_, _>>();
+
+        let mut usage = 0_u64;
+        let mut candidates = Vec::new();
+        for record in downloads {
+            let path = Path::new(&record.destination);
+            let cache_path = match record.state.as_str() {
+                "completed" => path.to_path_buf(),
+                "interrupted" => download_partial_path(path),
+                _ => continue,
+            };
+            let size = match std::fs::metadata(&cache_path) {
+                Ok(metadata) if metadata.is_file() => metadata.len(),
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(StorageError::Io(error).into()),
+            };
+            usage = usage.saturating_add(size);
+            if !protected.contains(&record.track_id) {
+                candidates.push((
+                    record.state != "interrupted",
+                    last_played.get(&record.track_id).copied().unwrap_or(0),
+                    record.track_id,
+                    size,
+                ));
+            }
+        }
+
+        let bytes_before = usage;
+        candidates.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.0.cmp(&right.2.0))
+        });
+        let mut removed_tracks = 0;
+        for (_, _, track_id, size) in candidates {
+            if usage <= budget_bytes {
+                break;
+            }
+            if self.remove_download(&track_id)? {
+                usage = usage.saturating_sub(size);
+                removed_tracks += 1;
+            }
+        }
+
+        Ok(DownloadEvictionSummary {
+            budget_bytes,
+            bytes_before,
+            bytes_after: usage,
+            removed_tracks,
+        })
     }
 
     pub fn select_tab(&mut self, tab: AppTab) {
@@ -2152,6 +2235,44 @@ mod tests {
             .unwrap();
         assert!(app.play_downloaded_track(&track.id).is_err());
         assert!(app.view_state().unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn download_budget_evicts_oldest_unqueued_files_and_protects_queue_sources() {
+        let mut app = runtime();
+        let directory =
+            std::env::temp_dir().join(format!("audify-budget-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let oldest = track("offline:oldest");
+        let newer = track("offline:newer");
+        let queued = track("offline:queued");
+        let oldest_path = directory.join("oldest.m4a");
+        let newer_path = directory.join("newer.m4a");
+        let queued_path = directory.join("queued.m4a");
+        std::fs::write(&oldest_path, [1_u8; 10]).unwrap();
+        std::fs::write(&newer_path, [2_u8; 10]).unwrap();
+        std::fs::write(&queued_path, [3_u8; 10]).unwrap();
+        app.record_completed_download(&oldest, &oldest_path)
+            .unwrap();
+        app.record_completed_download(&newer, &newer_path).unwrap();
+        app.record_completed_download(&queued, &queued_path)
+            .unwrap();
+        app.database().record_play(&oldest.id, 1_000).unwrap();
+        app.database().record_play(&newer.id, 2_000).unwrap();
+        app.enqueue_local(&queued.id, &queued_path).unwrap();
+
+        let result = app.evict_downloads_to_budget(20).unwrap();
+
+        assert_eq!(result.bytes_before, 30);
+        assert_eq!(result.bytes_after, 20);
+        assert_eq!(result.removed_tracks, 1);
+        assert!(!oldest_path.exists());
+        assert!(newer_path.is_file());
+        assert!(queued_path.is_file());
+        assert!(app.database().load_download(&oldest.id).unwrap().is_none());
+        assert!(app.database().load_download(&newer.id).unwrap().is_some());
+        assert!(app.database().load_download(&queued.id).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

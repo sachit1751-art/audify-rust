@@ -1607,6 +1607,53 @@ fn run_ui(
 
     let weak = window.as_weak();
     let app = Rc::clone(&runtime);
+    window.on_optimize_download_storage(move || {
+        let budget_gb = app
+            .borrow()
+            .get_setting("download_storage_budget_gb")
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| matches!(value, 1 | 2 | 5 | 10))
+            .unwrap_or(2);
+        let budget_bytes = budget_gb * 1024 * 1024 * 1024;
+        let result = app.borrow().evict_downloads_to_budget(budget_bytes);
+        if let Some(window) = weak.upgrade() {
+            match result {
+                Ok(summary) if summary.removed_tracks == 0 => {
+                    window.set_scan_status(format!(
+                        "Offline cache is {}; no unqueued downloads needed removal.",
+                        format_bytes(summary.bytes_after)
+                    ).into());
+                }
+                Ok(summary) => {
+                    let status = if summary.bytes_after > summary.budget_bytes {
+                        format!(
+                            "Removed {} old downloads and freed {}. Cache remains at {} because queued downloads are protected or active transfers are not evictable.",
+                            summary.removed_tracks,
+                            format_bytes(summary.bytes_before.saturating_sub(summary.bytes_after)),
+                            format_bytes(summary.bytes_after)
+                        )
+                    } else {
+                        format!(
+                            "Removed {} old downloads and freed {}. Offline cache is now {}.",
+                            summary.removed_tracks,
+                            format_bytes(summary.bytes_before.saturating_sub(summary.bytes_after)),
+                            format_bytes(summary.bytes_after)
+                        )
+                    };
+                    window.set_scan_status(status.into());
+                }
+                Err(error) => window.set_scan_status(
+                    format!("Could not optimize offline storage: {error:?}").into(),
+                ),
+            }
+            sync_navigation(&window, &app.borrow());
+        }
+    });
+
+    let weak = window.as_weak();
+    let app = Rc::clone(&runtime);
     window.on_remove_playlist_track(move |playlist_id, index| {
         let result = app
             .borrow()
@@ -1983,6 +2030,14 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
             .flatten()
             .is_some_and(|value| value.eq_ignore_ascii_case("true")),
     );
+    let download_budget_gb = runtime
+        .get_setting("download_storage_budget_gb")
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| matches!(value, 1 | 2 | 5 | 10))
+        .unwrap_or(2);
+    window.set_settings_download_budget_gb(download_budget_gb.to_string().into());
     window.set_settings_crossfade_on_skip(
         runtime
             .get_setting("crossfade_on_skip")
@@ -2025,6 +2080,21 @@ fn sync_navigation(window: &MainWindow, runtime: &AppRuntime) {
         })
         .collect::<Vec<_>>();
     window.set_download_items(ModelRc::new(VecModel::from(download_rows)));
+    let cached_bytes = state
+        .downloads
+        .iter()
+        .filter(|download| matches!(download.state.as_str(), "completed" | "interrupted"))
+        .fold(0_u64, |total, download| {
+            total.saturating_add(download.bytes_downloaded)
+        });
+    window.set_download_storage_summary(
+        format!(
+            "Offline cache: {} · budget: {} GB",
+            format_bytes(cached_bytes),
+            download_budget_gb
+        )
+        .into(),
+    );
     let selected_playlist_id = match &state.destination {
         AppDestination::Route(entry) => match &entry.route {
             AppRoute::LocalPlaylist { playlist_id } => Some(*playlist_id),

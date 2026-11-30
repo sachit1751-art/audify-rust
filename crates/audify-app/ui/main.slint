@@ -286,6 +286,7 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-wifi-only-downloads: false;
     in-out property <bool> settings-auto-download-liked: false;
     in-out property <bool> settings-download-liked: false;
+    in-out property <string> settings-download-budget-gb: "2";
     in-out property <bool> settings-crossfade-on-skip: false;
     in-out property <string> empty-state: "";
     in-out property <bool> loading: false;
@@ -313,6 +314,7 @@ export component MainWindow inherits Window {
     in-out property <[DownloadRow]> download-items: [];
     in-out property <bool> download-active: false;
     in-out property <string> download-progress-text: "";
+    in-out property <string> download-storage-summary: "Offline cache: 0 B";
     in-out property <[TrackRow]> playlist-track-items: [];
     in-out property <[SmartPlaylistRow]> smart-playlist-items: [];
     in-out property <[TrackRow]> smart-playlist-track-items: [];
@@ -408,6 +410,7 @@ export component MainWindow inherits Window {
     callback resume-downloaded-track(string);
     callback cancel-provider-download();
     callback remove-downloaded-track(string);
+    callback optimize-download-storage();
     callback open-library-collection(string);
     callback open-library-entity(string, string);
 
@@ -782,12 +785,24 @@ export component MainWindow inherits Window {
                     Button { text: root.settings-auto-download-liked ? "Enabled" : "Disabled"; clicked => { root.setting-changed("auto_download_liked_songs", root.settings-auto-download-liked ? "false" : "true"); } }
                     Text { text: "Keep liked songs offline"; color: root.app-text; font-size: 14px; }
                     Button { text: root.settings-download-liked ? "Enabled" : "Disabled"; clicked => { root.setting-changed("download_liked_songs", root.settings-download-liked ? "false" : "true"); } }
+                    Text { text: "Offline storage budget"; color: root.app-text; font-size: 14px; }
+                    Button {
+                        text: root.settings-download-budget-gb + " GB";
+                        clicked => {
+                            root.setting-changed("download_storage_budget_gb",
+                                root.settings-download-budget-gb == "1" ? "2" :
+                                (root.settings-download-budget-gb == "2" ? "5" :
+                                (root.settings-download-budget-gb == "5" ? "10" : "1")));
+                        }
+                    }
                     Button { text: "Manage downloaded music"; clicked => { root.open-download-manager(); } }
                     Text { text: "These preferences are saved locally. Automatic liked-song scheduling is not yet migrated."; color: root.app-muted-text; font-size: 11px; wrap: word-wrap; }
                 }
                 if root.current-route == "Download Manager" : VerticalBox {
                     spacing: 10px;
                     Text { text: "Offline music"; color: root.app-text; font-size: 16px; font-weight: 650; }
+                    Text { text: root.download-storage-summary; color: root.app-muted-text; font-size: 12px; }
+                    Button { text: "Optimize storage · remove oldest unused"; clicked => { root.optimize-download-storage(); } }
                     if root.download-active : VerticalBox {
                         Text { text: root.download-progress-text; color: root.app-muted-text; font-size: 12px; wrap: word-wrap; }
                         Button { text: "Cancel active download"; clicked => { root.cancel-provider-download(); } }
