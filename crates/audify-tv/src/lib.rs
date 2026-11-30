@@ -222,6 +222,28 @@ fn sync_tv(window: &TvWindow, app: &AppRuntime) {
     }
 }
 
+fn sync_tv_playback(window: &TvWindow, app: &AppRuntime) {
+    let playback = app.playback();
+    let Some(track) = playback.current_track() else {
+        return;
+    };
+    let position_ms = playback.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let duration_ms = track.duration_ms.unwrap_or_default();
+    window.set_current_title(track.title.clone().into());
+    window.set_current_artist(track.artist.clone().into());
+    window.set_playing(playback.is_playing());
+    window.set_playback_position_ms(position_ms as f32);
+    window.set_playback_duration_ms(duration_ms as f32);
+    window.set_playback_time_label(
+        format!(
+            "{} / {}",
+            format_tv_time(position_ms),
+            format_tv_time(duration_ms)
+        )
+        .into(),
+    );
+}
+
 fn run_tv(
     database: Option<AudifyDatabase>,
     platform_app: Option<PlatformApp>,
@@ -751,14 +773,19 @@ fn poll_provider_stream(
 
 fn schedule_tv_playback_clock(window: slint::Weak<TvWindow>, app: Rc<RefCell<AppRuntime>>) {
     slint::Timer::single_shot(Duration::from_millis(250), move || {
-        match app.borrow_mut().tick_playback() {
-            Ok(_) => {}
+        let changed = match app.borrow_mut().tick_playback() {
+            Ok(changed) => changed,
             Err(error) => {
                 eprintln!("Audify TV: playback clock failed: {error:?}");
+                false
             }
-        }
+        };
         if let Some(window) = window.upgrade() {
-            sync_tv(&window, &app.borrow());
+            if changed {
+                sync_tv(&window, &app.borrow());
+            } else {
+                sync_tv_playback(&window, &app.borrow());
+            }
         }
         schedule_tv_playback_clock(window, app);
     });

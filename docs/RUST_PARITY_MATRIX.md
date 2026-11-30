@@ -419,6 +419,6 @@ Do not remove legacy source until the relevant feature group passes this definit
 ### 2026-11-30 — Android TV playback seek and live playhead
 
 - Added a TV transport seek slider and elapsed/duration labels in `crates/audify-tv/ui/tv.slint`; release seeks dispatch to `AppRuntime::seek_to_ms`.
-- The TV playback clock now refreshes the UI every 250 ms rather than only when `tick_playback` reports a state transition. This keeps the progress slider moving during ordinary playback while still servicing automatic skip segments and end-of-stream queue advancement.
+- The TV playback clock now refreshes transport fields every 250 ms rather than only when `tick_playback` reports a state transition. Ordinary ticks read only the in-memory playback session; the full database-backed TV view is rebuilt only when a playback transition occurs, avoiding repeated full-library/database refreshes just to animate the playhead.
 - Added a time-format test covering zero, minute and hour durations.
 - Validation: `cargo fmt --all --check`, `cargo test --workspace --offline` (**177 tests**), `cargo clippy --workspace --all-targets --offline -- -D warnings`, `git diff --check`, Android ARM64/x86_64 workspace cross-checks and TV ARM64/x86_64 native Gradle builds (`BUILD SUCCESSFUL`) passed. No APK/AAB packaging was run.
