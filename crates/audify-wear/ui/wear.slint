@@ -60,6 +60,8 @@ export component WearWindow inherits Window {
     callback toggle-play();
     callback next-clicked();
     callback previous-clicked();
+    callback seek-backward();
+    callback seek-forward();
     callback like-clicked();
     callback shuffle-clicked();
     callback repeat-clicked();
@@ -107,6 +109,11 @@ export component WearWindow inherits Window {
                 Button { text: "|◀"; clicked => { root.previous-clicked(); } }
                 Button { text: root.playing ? "Ⅱ" : "▶"; clicked => { root.toggle-play(); } }
                 Button { text: "▶|"; clicked => { root.next-clicked(); } }
+            }
+            HorizontalBox {
+                spacing: 12px;
+                Button { text: "−15s"; clicked => { root.seek-backward(); } }
+                Button { text: "+15s"; clicked => { root.seek-forward(); } }
             }
             HorizontalBox {
                 spacing: 8px;

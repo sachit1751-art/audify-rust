@@ -8,7 +8,7 @@ use protocol::WearSnapshot;
 #[cfg(target_os = "android")]
 use protocol::{
     CMD_LIKE, CMD_NEXT, CMD_OUTPUTS, CMD_PODCAST_PLAY, CMD_PODCASTS, CMD_PREVIOUS, CMD_QUEUE,
-    CMD_REPEAT, CMD_SELECT_OUTPUT, CMD_SHUFFLE, CMD_SKIP_TO, CMD_SKIP_TO_ENTRY, CMD_SYNC,
+    CMD_REPEAT, CMD_SEEK, CMD_SELECT_OUTPUT, CMD_SHUFFLE, CMD_SKIP_TO, CMD_SKIP_TO_ENTRY, CMD_SYNC,
     CMD_TOGGLE, LinkState, PodcastPlayRequest,
 };
 use slint::ComponentHandle;
@@ -40,6 +40,13 @@ fn wall_time_ms() -> u64 {
 fn format_time(milliseconds: u64) -> String {
     let seconds = milliseconds / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn seek_target(position_ms: u64, duration_ms: u64, delta_ms: i64) -> u64 {
+    (position_ms as i128 + delta_ms as i128)
+        .clamp(0, duration_ms as i128)
+        .min(u64::MAX as i128) as u64
 }
 
 #[cfg(target_os = "android")]
@@ -168,6 +175,42 @@ fn run_wear(
         let link_for_command = link.clone();
         window.on_previous_clicked(move || {
             send_command(weak.clone(), link_for_command.clone(), CMD_PREVIOUS, "")
+        });
+
+        let weak = window.as_weak();
+        let link_for_command = link.clone();
+        let state = Rc::clone(&snapshot);
+        window.on_seek_backward(move || {
+            let target =
+                state.borrow().now_playing.as_ref().map(|now| {
+                    seek_target(now.position_at(wall_time_ms()), now.duration_ms, -15_000)
+                });
+            if let Some(target) = target {
+                send_command(
+                    weak.clone(),
+                    link_for_command.clone(),
+                    CMD_SEEK,
+                    &target.to_string(),
+                );
+            }
+        });
+
+        let weak = window.as_weak();
+        let link_for_command = link.clone();
+        let state = Rc::clone(&snapshot);
+        window.on_seek_forward(move || {
+            let target =
+                state.borrow().now_playing.as_ref().map(|now| {
+                    seek_target(now.position_at(wall_time_ms()), now.duration_ms, 15_000)
+                });
+            if let Some(target) = target {
+                send_command(
+                    weak.clone(),
+                    link_for_command.clone(),
+                    CMD_SEEK,
+                    &target.to_string(),
+                );
+            }
         });
 
         let weak = window.as_weak();
@@ -515,5 +558,12 @@ mod tests {
             snapshot.now_playing.as_ref().unwrap().position_at(11_000),
             40_000
         );
+    }
+
+    #[test]
+    fn watch_seek_targets_clamp_to_track_bounds() {
+        assert_eq!(seek_target(10_000, 120_000, -15_000), 0);
+        assert_eq!(seek_target(30_000, 120_000, 15_000), 45_000);
+        assert_eq!(seek_target(115_000, 120_000, 15_000), 120_000);
     }
 }
